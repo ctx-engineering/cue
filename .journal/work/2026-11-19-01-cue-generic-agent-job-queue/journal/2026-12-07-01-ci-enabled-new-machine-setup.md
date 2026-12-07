@@ -7,7 +7,7 @@ title: "CI workflow enabled, djournal upgraded to 0.15.1, new-machine setup docu
 summary: "After PR #3 (M4) merged, moved docs/ci.yml to .github/workflows/ci.yml, upgraded djournal assets to 0.15.1 with the pi harness, and documented new-machine setup in the README, on branch ci-workflow. A clean npm ci plus npm run check passes 129/129 on Node 22 and Node 24; the push and the first CI run are still pending."
 createdBy: "45464946+AlexandruCalinica@users.noreply.github.com"
 createdAt: "2026-12-07T20:21:21.886Z"
-updatedAt: "2026-12-07T20:34:56.000Z"
+updatedAt: "2026-12-07T20:44:51.504Z"
 source: manual
 metadata:
   codeReferences:
@@ -90,6 +90,13 @@ use recorded fixtures, so the `claude` and `codex` CLIs are needed only for manu
 corrects the journal paragraph: `.journal/work/` is committed and only `.journal/.install/` is
 ignored, then run `npm i -g djournal` and `journal install ... --yes`.
 
+### Namespace, rename and repo move
+
+Release namespace decided as `ctx-engineering` (decision entry); the user created the npm and
+GitHub orgs and moved the repo to `ctx-engineering/cue` (`origin` updated). `@cue/cli` is now
+`@ctx-engineering/cue` (package.json, vitest alias, CLI test import, lockfile, README); the other
+packages stay private `@cue/*`. `npm run check` passed 129/129 after the rename (Node 22).
+
 ## Key Implementation Details
 
 - libeam comes from npm (`0.3.0` in daemon and cli), so a fresh clone needs no local link.
@@ -107,6 +114,7 @@ ignored, then run `npm i -g djournal` and `journal install ... --yes`.
 | `npm ci && npm run check` (Node 24.16.0, on `main`) | pass | 16 files, 129/129 tests |
 | `npx eslint .` after README edit | pass | |
 | `diff -rq` store vs repo `.journal/work/<slug>` | identical | before this entry |
+| `npm run check` after CLI rename (Node 22) | pass | 129/129 |
 | GitHub Actions run | not run | pending push |
 
 ## Files Modified
@@ -129,8 +137,7 @@ ignored, then run `npm i -g djournal` and `journal install ... --yes`.
 ## Next Steps
 
 1. Push `ci-workflow`, open a PR, watch the first Actions run on Node 22 and 24, merge.
-2. Run `djournal sync --work 2026-11-19-01-cue-generic-agent-job-queue` so this entry reaches the
-   committed projection.
+2. Sync the journal (`djournal sync --work <slug>`) after any further entry edits.
 3. On the other machine: clone, `npm ci`, `npm run check`, `npm i -g djournal`, `journal install`.
 4. Write the M5 plan (runner nodes with libeam roles; store-backed leases across nodes) with
    journal-plan, then implement.
@@ -140,3 +147,6 @@ ignored, then run `npm i -g djournal` and `journal install ... --yes`.
 
 - `d963d69` chore(journal): upgrade djournal assets to 0.15.1 and add the pi harness
 - `a86bf74` ci: enable the GitHub Actions workflow and document new-machine setup
+- `6a6635f` chore(journal): record CI enablement and new-machine setup
+- `f6a1d99` chore(journal): record the ctx-engineering release namespace decision
+- `1d23875` chore(cli): rename @cue/cli to @ctx-engineering/cue; point the README at ctx-engineering/cue

@@ -3,10 +3,10 @@ id: ent_01a25237-778e-76a1-a24f-57a512712294
 workItemId: wi_01a1f564-641f-7c6c-972f-5757c4fb6fef
 entryType: decision
 title: "Publish under the ctx-engineering namespace (npm @ctx-engineering, GitHub org ctx-engineering)"
-summary: "cue will publish as @ctx-engineering/* on npm under the ctx-engineering GitHub org, matching the user's ctx.engineering domain with the dot as a hyphen. Both orgs were created on 2026-12-07; renaming from @cue/* is deferred to the release workflow after M5."
+summary: "cue will publish as @ctx-engineering/* on npm under the ctx-engineering GitHub org, matching the user's ctx.engineering domain with the dot as a hyphen. Both orgs were created on 2026-12-07; the CLI package is now @ctx-engineering/cue, the internal packages stay private @cue/*, and the repo lives at ctx-engineering/cue."
 createdBy: "45464946+AlexandruCalinica@users.noreply.github.com"
 createdAt: "2026-12-07T20:34:56.000Z"
-updatedAt: "2026-12-07T20:34:56.000Z"
+updatedAt: "2026-12-07T20:44:51.504Z"
 source: manual
 metadata:
   codeReferences:
@@ -44,9 +44,12 @@ The longer name costs little: only the CLI install command and docs show it to u
 
 ## Consequences
 
-- The packages will be renamed from `@cue/*` to `@ctx-engineering/*` when the release
-  workflow is added, not before.
-- Moving the repository into the `ctx-engineering` GitHub org is optional and not decided.
+- Update (same day, user choice): only the CLI was renamed, `@cue/cli` to `@ctx-engineering/cue`
+  (commit `1d23875`). The five internal packages stay private `@cue/*`; publishing
+  `@ctx-engineering/cue` later means bundling them into it, and adding a `cued` bin to it.
+  The other options, all six packages as `@ctx-engineering/cue-*` or `@ctx-engineering/<name>`,
+  were not chosen.
+- The user moved the repository to `ctx-engineering/cue`; the local `origin` now points there.
 
 ## Validation / Evidence
 
@@ -56,5 +59,5 @@ The longer name costs little: only the CLI install command and docs show it to u
 ## Follow-Up
 
 - Verify `ctx.engineering` on the GitHub org.
-- After M5: release workflow (tag-triggered, `npm publish --provenance`), package rename, and
-  deciding which packages become public.
+- After M5: release workflow (tag-triggered, `npm publish --provenance`) that bundles the internal
+  packages into `@ctx-engineering/cue` and ships both `cue` and `cued`.
