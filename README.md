@@ -215,18 +215,25 @@ First publish (once, by hand, because npm only accepts a trusted publisher for a
 
 ```sh
 npm login                                         # an owner of the ctx-engineering npm org
-npm ci && npm run build && npm run bundle && npm run smoke
-npm publish -w @ctx-engineering/cue               # 0.1.0, no provenance for this one
-npm trust github @ctx-engineering/cue --repo ctx-engineering/cue --file release.yml --allow-publish
+npm ci && npm run smoke                           # prepack rebuilds and re-bundles
+npm publish -w @ctx-engineering/cue               # 0.1.0; no provenance for this one
 ```
 
-`npm trust` needs npm >= 11.15; the same settings can be entered on the package's npmjs.com
-settings page. A new trusted publisher expires if it is not used for a publish within 2 days.
+Do not push a `v0.1.0` tag: `release.yml` would fail because that version already exists.
 
-journal: this repo uses [djournal](https://www.npmjs.com/package/djournal) (`.agents/`, `AGENTS.md`). The shared
-journal under `.journal/work/` is committed; the machine-local files (`.djournal.json`, `.journal/.install/`,
-`.claude/settings.json`) are gitignored. On a new machine, run `npm i -g djournal`, then
-`journal install --target . --harness claude-code,codex,grok-bot,pi --yes`.
+Switching to tag releases: set up the trusted publisher only when the next release is ready,
+because a new trusted publisher expires if no publish uses it within 2 days. Bump
+`packages/cli/package.json` to `0.1.1`, merge, then:
+
+```sh
+npm install -g npm@latest                         # npm trust needs npm >= 11.15
+npm trust github @ctx-engineering/cue --repo ctx-engineering/cue --file release.yml --allow-publish
+git tag v0.1.1 && git push origin v0.1.1
+```
+
+The same trusted-publisher settings can be entered on the package's settings page on npmjs.com
+(organization `ctx-engineering`, repository `cue`, workflow `release.yml`, allow `npm publish`).
+Once tag releases work, consider setting the package to disallow token publishing.
 
 ## Milestones
 

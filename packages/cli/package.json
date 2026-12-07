@@ -11,7 +11,13 @@
   },
   "homepage": "https://github.com/ctx-engineering/cue#readme",
   "bugs": "https://github.com/ctx-engineering/cue/issues",
-  "keywords": ["coding-agents", "job-queue", "claude-code", "codex", "libeam"],
+  "keywords": [
+    "coding-agents",
+    "job-queue",
+    "claude-code",
+    "codex",
+    "libeam"
+  ],
   "engines": {
     "node": ">=22.13"
   },
@@ -25,7 +31,8 @@
     "LICENSE"
   ],
   "scripts": {
-    "bundle": "node scripts/bundle.mjs"
+    "bundle": "node scripts/bundle.mjs",
+    "prepack": "npm --prefix ../.. run build && node scripts/bundle.mjs"
   },
   "publishConfig": {
     "access": "public"
