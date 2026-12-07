@@ -175,18 +175,24 @@ same `node.id` and `dataDir` and it picks them up.
 
 ## Development
 
+Setting up a new machine:
+
 ```sh
-npm install
-npm run lint && npm run build && npm test
+# Node >= 22.13 (cue uses node:sqlite); CI tests on 22 and 24
+git clone git@github.com:AlexandruCalinica/cue.git && cd cue
+npm ci
+npm run check          # lint + build + tests; no agent CLIs or network services needed
 ```
 
-Node ≥ 22.13 (for `node:sqlite`).
+The tests replay recorded harness fixtures, so `claude` and `codex` are only needed to run real jobs
+through `cued` by hand.
 
-CI: the workflow lives at [`docs/ci.yml`](docs/ci.yml) for now; move it to
-`.github/workflows/ci.yml` to enable it (pushing workflow files needs a token with the `workflow` scope).
+CI: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs `npm ci`, lint, build and tests on
+Node 22 and 24 for pushes to `main` and for pull requests.
 
-journal: this repo uses [djournal](https://www.npmjs.com/package/djournal) (`.agents/`, `AGENTS.md`). Its
-machine-local files (`.djournal.json`, `.journal/`, `.claude/settings.json`) are gitignored; recreate them with
+journal: this repo uses [djournal](https://www.npmjs.com/package/djournal) (`.agents/`, `AGENTS.md`). The shared
+journal under `.journal/work/` is committed; the machine-local files (`.djournal.json`, `.journal/.install/`,
+`.claude/settings.json`) are gitignored. On a new machine, run `npm i -g djournal`, then
 `journal install --target . --harness claude-code,codex,grok-bot,pi --yes`.
 
 ## Milestones
