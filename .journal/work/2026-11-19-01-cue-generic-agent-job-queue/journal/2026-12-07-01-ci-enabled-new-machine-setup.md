@@ -7,7 +7,7 @@ title: "CI workflow enabled, djournal upgraded to 0.15.1, new-machine setup docu
 summary: "After PR #3 (M4) merged, moved docs/ci.yml to .github/workflows/ci.yml, upgraded djournal assets to 0.15.1 with the pi harness, and documented new-machine setup in the README, on branch ci-workflow. A clean npm ci plus npm run check passes 129/129 on Node 22 and Node 24; the push and the first CI run are still pending."
 createdBy: "45464946+AlexandruCalinica@users.noreply.github.com"
 createdAt: "2026-12-07T20:21:21.886Z"
-updatedAt: "2026-12-07T20:21:21.886Z"
+updatedAt: "2026-12-07T20:34:56.000Z"
 source: manual
 metadata:
   codeReferences:
@@ -35,6 +35,12 @@ links:
     relation: references
     createdAt: "2026-12-07T20:21:21.886Z"
     targetPath: 2026-11-20-02-m0-scaffold.md
+  - id: lnk_01a25237-77b4-720f-a515-d116d5bd85db
+    fromEntryId: ent_01a2522b-08d4-76cb-bae8-1b4680c29b96
+    toEntryId: ent_01a25237-778e-76a1-a24f-57a512712294
+    relation: references
+    createdAt: "2026-12-07T20:34:56.000Z"
+    targetPath: ../decisions/2026-12-07-01-decision-ctx-engineering-namespace.md
 ---
 
 # Entry 9: CI enabled, new-machine setup
@@ -111,6 +117,10 @@ ignored, then run `npm i -g djournal` and `journal install ... --yes`.
 | `README.md` | new-machine setup, CI status, corrected journal paragraph |
 | `.gitignore` | `pi` added to the install command in the comment |
 | `.agents/`, `.claude/skills/`, `.pi/`, `integrations/grok-bot/` | djournal 0.15.1 assets |
+
+## Decisions
+
+- Release namespace `@ctx-engineering` / GitHub org `ctx-engineering` (decision entry).
 
 ## Open Questions / Blockers
 
