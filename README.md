@@ -24,7 +24,7 @@ release flow. Anything org-specific plugs in through [hooks](#extension-model-ho
 | `@cue/harness` | `HarnessAdapter` interface, normalised `HarnessEvent`s, the Claude Code and Codex CLI adapters |
 | `@cue/router` | Pure routing (`route(spec, config)`), quota/rate-limit state and spend budgets |
 | `@cue/daemon` | `cued`: Gateway, Scheduler and JobActors, process controller, script hook runner, notifier; `@cue/daemon/protocol` for clients |
-| `@cue/cli` | `cue`: the client, itself a short-lived libeam node |
+| `@ctx-engineering/cue` (`packages/cli`) | `cue`: the client, itself a short-lived libeam node |
 
 ## Design
 
@@ -179,7 +179,7 @@ Setting up a new machine:
 
 ```sh
 # Node >= 22.13 (cue uses node:sqlite); CI tests on 22 and 24
-git clone git@github.com:AlexandruCalinica/cue.git && cd cue
+git clone git@github.com:ctx-engineering/cue.git && cd cue
 npm ci
 npm run check          # lint + build + tests; no agent CLIs or network services needed
 ```

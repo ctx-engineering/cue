@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { describeWait, formatStats, parseCommand } from "@cue/cli";
+import { describeWait, formatStats, parseCommand } from "@ctx-engineering/cue";
 
 describe("cli", () => {
   it("parses the verbs", () => {
