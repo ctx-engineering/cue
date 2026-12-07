@@ -14,11 +14,14 @@
     "build": "tsc -b packages/core packages/store packages/harness packages/router packages/daemon packages/cli",
     "lint": "eslint .",
     "test": "vitest run",
-    "check": "npm run lint && npm run build && npm test"
+    "check": "npm run lint && npm run build && npm test",
+    "bundle": "npm run bundle -w @ctx-engineering/cue",
+    "smoke": "bash scripts/smoke-pack.sh"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.5",
     "@types/node": "^22.20.5",
+    "esbuild": "^0.28.2",
     "eslint": "^9.39.5",
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.73.0",

@@ -10,3 +10,4 @@ coverage
 .djournal.json
 .journal/.install/
 .claude/settings.json
+bundle

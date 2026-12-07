@@ -1,21 +1,42 @@
 {
   "name": "@ctx-engineering/cue",
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.1.0",
+  "description": "cue: a generic, multi-harness job queue for coding agents (Claude Code, Codex), built on libeam. Ships the cue client and the cued daemon.",
   "type": "module",
   "license": "ISC",
-  "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "default": "./dist/index.js"
-    }
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ctx-engineering/cue.git",
+    "directory": "packages/cli"
   },
-  "dependencies": {
-    "@cue/core": "0.0.0",
-    "@cue/daemon": "0.0.0",
-    "libeam": "0.3.0"
+  "homepage": "https://github.com/ctx-engineering/cue#readme",
+  "bugs": "https://github.com/ctx-engineering/cue/issues",
+  "keywords": ["coding-agents", "job-queue", "claude-code", "codex", "libeam"],
+  "engines": {
+    "node": ">=22.13"
   },
   "bin": {
-    "cue": "./dist/cue.js"
+    "cue": "./bundle/cue.js",
+    "cued": "./bundle/cued.js"
+  },
+  "files": [
+    "bundle",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "bundle": "node scripts/bundle.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "libeam": "0.3.0",
+    "yaml": "^2.8.1",
+    "zod": "^4.1.12"
+  },
+  "devDependencies": {
+    "@cue/core": "0.0.0",
+    "@cue/daemon": "0.0.0"
   }
 }

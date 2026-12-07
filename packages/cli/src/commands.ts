@@ -9,6 +9,7 @@ export type Command =
   | { readonly kind: "stats"; readonly json: boolean }
   | { readonly kind: "audit"; readonly limit: number; readonly client: string | null; readonly json: boolean }
   | { readonly kind: "keygen"; readonly out: string | null }
+  | { readonly kind: "version" }
   | { readonly kind: "help" };
 
 export const USAGE = `usage:
@@ -22,6 +23,7 @@ export const USAGE = `usage:
                                 recent audited gateway calls (submits, cancels, rejections)
   cue keygen [--out FILE]       new client key: private key to FILE (mode 0600) or stdout,
                                 public key (for cue.yaml clients.<name>.publicKey) to stderr
+  cue --version                 print the version (cued --version too)
 
 connection: CUE_SEEDS (host:gossipPort,... where gossipPort = daemon port + 2), CUE_COOKIE (cluster secret)
 identity:   CUE_CLIENT (client name in cue.yaml), CUE_KEY_FILE (private key from cue keygen);
@@ -32,6 +34,7 @@ optional:   CUE_REQUESTER (default: OS user), CUE_CLIENT_ADDRESS (bind/advertise
 /** Pure argv parsing so the CLI contract is testable without a cluster. */
 export function parseCommand(argv: readonly string[]): Command {
   const [verb, ...rest] = argv;
+  if (verb === "--version" || verb === "-v") return { kind: "version" };
   const { values, positionals } = parseArgs({
     args: [...rest],
     allowPositionals: true,
@@ -61,6 +64,8 @@ export function parseCommand(argv: readonly string[]): Command {
       return { kind: "audit", limit: n ?? 50, client: values.client ?? null, json: values.json };
     case "keygen":
       return { kind: "keygen", out: values.out ?? null };
+    case "version":
+      return { kind: "version" };
     default:
       return { kind: "help" };
   }

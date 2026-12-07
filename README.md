@@ -149,6 +149,15 @@ not configured have no lane cap.
 
 ## Running
 
+From npm, both binaries come in one package:
+
+```sh
+npm install -g @ctx-engineering/cue               # Node >= 22.13; provides cue and cued
+cued cue.yaml
+```
+
+From a checkout, the same steps with the built files:
+
 ```sh
 npm install && npm run build
 export CUE_COOKIE="$(openssl rand -hex 24)"      # shared by cued and every client
@@ -188,7 +197,31 @@ The tests replay recorded harness fixtures, so `claude` and `codex` are only nee
 through `cued` by hand.
 
 CI: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs `npm ci`, lint, build and tests on
-Node 22 and 24 for pushes to `main` and for pull requests.
+Node 22 and 24 for pushes to `main` and for pull requests, then `npm run bundle` and `npm run smoke`.
+
+Releases: only `packages/cli` is published, as `@ctx-engineering/cue`. `npm run bundle`
+([`packages/cli/scripts/bundle.mjs`](packages/cli/scripts/bundle.mjs)) uses esbuild to inline the
+private `@cue/*` packages into `bundle/cue.js` and `bundle/cued.js`; `libeam`, `zod` and `yaml` stay
+real dependencies. `npm run smoke` ([`scripts/smoke-pack.sh`](scripts/smoke-pack.sh)) installs the
+packed tarball into a scratch prefix and runs a job through the installed `cued` and `cue`.
+
+To release, bump `version` in `packages/cli/package.json`, merge, then push a matching tag
+(`git tag v0.1.1 && git push origin v0.1.1`). [`release.yml`](.github/workflows/release.yml)
+checks, bundles, smoke-tests, publishes with npm trusted publishing (OIDC, provenance included) and
+creates a GitHub Release. The trusted publisher on npmjs.com names repo `ctx-engineering/cue`,
+workflow `release.yml`, with `npm publish` allowed.
+
+First publish (once, by hand, because npm only accepts a trusted publisher for an existing package):
+
+```sh
+npm login                                         # an owner of the ctx-engineering npm org
+npm ci && npm run build && npm run bundle && npm run smoke
+npm publish -w @ctx-engineering/cue               # 0.1.0, no provenance for this one
+npm trust github @ctx-engineering/cue --repo ctx-engineering/cue --file release.yml --allow-publish
+```
+
+`npm trust` needs npm >= 11.15; the same settings can be entered on the package's npmjs.com
+settings page. A new trusted publisher expires if it is not used for a publish within 2 days.
 
 journal: this repo uses [djournal](https://www.npmjs.com/package/djournal) (`.agents/`, `AGENTS.md`). The shared
 journal under `.journal/work/` is committed; the machine-local files (`.djournal.json`, `.journal/.install/`,

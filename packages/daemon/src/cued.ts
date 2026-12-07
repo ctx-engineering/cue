@@ -1,9 +1,13 @@
 #!/usr/bin/env node
 import { loggerConfig } from "libeam";
-import { loadConfig } from "@cue/core";
+import { loadConfig, VERSION } from "@cue/core";
 import { claudeAdapter, codexAdapter } from "@cue/harness";
 import { startCued } from "./daemon.js";
 
+if (process.argv[2] === "--version" || process.argv[2] === "-v") {
+  process.stdout.write(`${VERSION}\n`);
+  process.exit(0);
+}
 const configPath = process.argv[2] ?? "cue.yaml";
 const level = process.env["CUE_LOG_LEVEL"];
 loggerConfig.level = level === "debug" || level === "info" || level === "error" || level === "none" ? level : "warn";

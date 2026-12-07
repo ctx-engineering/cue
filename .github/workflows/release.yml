@@ -1,0 +1,40 @@
+name: release
+# Publishes @ctx-engineering/cue to npm when a version tag is pushed (v0.1.1, v0.2.0, ...).
+# Auth is npm trusted publishing (OIDC): no token secret. On npmjs.com the package's trusted
+# publisher must name repo ctx-engineering/cue and workflow file release.yml, with `npm publish`
+# allowed. Provenance is attached automatically because the repo and package are public.
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write # create the GitHub Release
+  id-token: write # npm trusted publishing (OIDC)
+concurrency:
+  group: release
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: npm >= 11.5.1 (trusted publishing)
+        run: npm install --global npm@^11.5.1 && npm --version
+      - name: Tag matches the package version
+        run: |
+          version="$(node -p "require('./packages/cli/package.json').version")"
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match packages/cli/package.json version ${version}" >&2
+            exit 1
+          fi
+      - run: npm ci
+      - run: npm run check
+      - run: npm run bundle
+      - run: npm run smoke
+      - run: npm publish -w @ctx-engineering/cue
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --generate-notes --verify-tag
