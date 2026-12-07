@@ -187,7 +187,7 @@ CI: the workflow lives at [`docs/ci.yml`](docs/ci.yml) for now; move it to
 
 journal: this repo uses [djournal](https://www.npmjs.com/package/djournal) (`.agents/`, `AGENTS.md`). Its
 machine-local files (`.djournal.json`, `.journal/`, `.claude/settings.json`) are gitignored; recreate them with
-`journal install --target . --harness claude-code,codex,grok-bot --yes`.
+`journal install --target . --harness claude-code,codex,grok-bot,pi --yes`.
 
 ## Milestones
 

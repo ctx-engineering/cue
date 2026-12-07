@@ -29,9 +29,13 @@ not merely by mentioning the skill or doing a CLI search.
   unless an applicable accepted plan already exists.
 
 Prompt hooks may append a `Recall glance`: up to five lexical journal candidates
-for the current prompt. Scan it; read a listed entry only when its title or
-summary bears on the request, and ignore the list otherwise. It does not replace
-`journal-recall` for history questions, nor the code-change evidence checkpoint.
+for the current prompt, each tagged with the prompt terms it matched. Before
+answering, open any listed entry whose title, summary, or matched terms touch the
+request's subject; when unsure, open it. Ignore the list only when every entry is
+clearly unrelated. The glance sees only the prompt text: when the prompt points
+at outside material, search again with its subject after reading it. It does not
+replace `journal-recall` for history questions, nor the code-change evidence
+checkpoint.
 
 Native conversation resume, auto memory, and plan mode remain useful but do not
 complete these journal steps. Preserve read-only restrictions and the existing
@@ -41,7 +45,9 @@ for unchanged skill instructions already loaded in this context.
 ## Classify
 
 - Honor `journal: off` and finish with `<!-- journal-status: off -->`.
-- For read-only work, use `journal-recall` or `journal-resume` only when history matters. Do not
+- For read-only work, search the journal for the subject of investigative
+  questions and of the session's first substantive request; use
+  `journal-recall` for history or rationale and `journal-resume` for continuity. Do not
   write an entry; finish with `<!-- journal-status: not-needed -->` unless
   recalled evidence materially affects current or closed work as described
   below.
