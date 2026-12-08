@@ -7,7 +7,7 @@ title: "GitHub repository hardened: squash-only, main and tag rulesets, npm envi
 summary: "At the user's request, applied hardening settings to ctx-engineering/cue: squash-only merges with PR titles, a main ruleset (PRs only, required title and check (22)/(24) from GitHub Actions, linear history), a v* tag ruleset, an npm environment limited to main, GitHub-owned actions only, and Dependabot, secret scanning and private reporting. The workflows and README were updated to match (release.yml runs in the npm environment; Dependabot titles pass the release policy)."
 createdBy: "45464946+AlexandruCalinica@users.noreply.github.com"
 createdAt: "2026-12-08T10:25:21.790Z"
-updatedAt: "2026-12-08T10:25:21.790Z"
+updatedAt: "2026-12-08T10:59:24.764Z"
 source: manual
 metadata:
   codeReferences:
@@ -53,7 +53,14 @@ links:
 | Actions | `selected`: GitHub-owned only; default token read-only; cannot approve PRs (already so) |
 | Security | Dependabot alerts and security updates, secret scanning and push protection, private vulnerability reporting: enabled |
 
-Branch `ci-workflow` is still unpushed; CI has never run.
+Branch `ci-workflow` was pushed over SSH; workflow files were accepted without the token's
+`workflow` scope. It is PR #9 ("ci: enable CI and npm releases with semantic-release"). The first
+CI run (Actions run 48045018027) passed `title`, `check (22)` and `check (24)`, with the tarball
+smoke test passing on both Node versions; the PR is mergeable (CLEAN).
+
+On push, GitHub reported 9 Dependabot alerts on `main`: 3 critical, 2 high, 3 moderate, 1 low.
+All are development dependencies (tinypool, cross-spawn, minimatch, vitest, @vitest/mocker); the
+fixes need vitest 4. Nothing affected ships in the npm package.
 
 ## Work Done This Session
 
@@ -86,7 +93,7 @@ Branch `ci-workflow` is still unpushed; CI has never run.
 | Ruleset 29009790 | tag `refs/tags/v*`, deletion/update/non_fast_forward |
 | Environment `npm` branch policies | `["main"]` |
 | Dependabot title samples through `check-pr-title.mjs` | valid |
-| GitHub Actions | not run (branch not pushed) |
+| GitHub Actions on PR #9 | pass: title, check (22), check (24); smoke passed on both |
 
 ## Open Questions / Blockers
 
@@ -95,10 +102,11 @@ Branch `ci-workflow` is still unpushed; CI has never run.
 
 ## Next Steps
 
-1. Push `ci-workflow`, open a PR titled conventionally, get `title`, `check (22)` and `check (24)` green, squash-merge.
+1. Squash-merge PR #9 (user).
 2. From `main`: publish 0.1.0 by hand, tag `v0.1.0`.
 3. Next release: trusted publisher with `--env npm`, manual dry run, `RELEASE_ENABLED=true`.
-4. M5 plan on the other machine.
+4. Separate PR: vitest 4 upgrade to clear the dev-dependency alerts.
+5. M5 plan on the other machine.
 
 ## Commits This Session
 
