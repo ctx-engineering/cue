@@ -6,7 +6,8 @@ coverage
 
 # djournal: machine-local install state (holds this machine's absolute store path).
 # The shared projection under .journal/work/ IS committed.
-# Run `journal install --target . --harness claude-code,codex,grok-bot --yes` after cloning.
+# Run `journal install --target . --harness claude-code,codex,grok-bot,pi --yes` after cloning.
 .djournal.json
 .journal/.install/
 .claude/settings.json
+bundle

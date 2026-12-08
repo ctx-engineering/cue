@@ -99,8 +99,8 @@ function auditTable(records: readonly AuditRecord[]): string {
   return columns(["AT", "CLIENT", "METHOD", "RESULT", "JOB", "REASON"], rows).join("\n");
 }
 
-/** Commands that talk to the daemon (everything except `help` and `keygen`). */
-export type RemoteCommand = Exclude<Command, { kind: "help" } | { kind: "keygen" }>;
+/** Commands that talk to the daemon (everything except `help`, `version` and `keygen`). */
+export type RemoteCommand = Exclude<Command, { kind: "help" } | { kind: "version" } | { kind: "keygen" }>;
 
 /** Executes one parsed command against the gateway. Returns the process exit code. */
 export async function runCommand(command: RemoteCommand, gateway: GatewayClient, io: Io): Promise<number> {

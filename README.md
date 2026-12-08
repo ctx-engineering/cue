@@ -24,7 +24,7 @@ release flow. Anything org-specific plugs in through [hooks](#extension-model-ho
 | `@cue/harness` | `HarnessAdapter` interface, normalised `HarnessEvent`s, the Claude Code and Codex CLI adapters |
 | `@cue/router` | Pure routing (`route(spec, config)`), quota/rate-limit state and spend budgets |
 | `@cue/daemon` | `cued`: Gateway, Scheduler and JobActors, process controller, script hook runner, notifier; `@cue/daemon/protocol` for clients |
-| `@cue/cli` | `cue`: the client, itself a short-lived libeam node |
+| `@ctx-engineering/cue` (`packages/cli`) | `cue`: the client, itself a short-lived libeam node |
 
 ## Design
 
@@ -149,6 +149,15 @@ not configured have no lane cap.
 
 ## Running
 
+From npm, both binaries come in one package:
+
+```sh
+npm install -g @ctx-engineering/cue               # Node >= 22.13; provides cue and cued
+cued cue.yaml
+```
+
+From a checkout, the same steps with the built files:
+
 ```sh
 npm install && npm run build
 export CUE_COOKIE="$(openssl rand -hex 24)"      # shared by cued and every client
@@ -175,19 +184,95 @@ same `node.id` and `dataDir` and it picks them up.
 
 ## Development
 
+Setting up a new machine:
+
 ```sh
-npm install
-npm run lint && npm run build && npm test
+# Node >= 22.13 (cue uses node:sqlite); CI tests on 22 and 24
+git clone git@github.com:ctx-engineering/cue.git && cd cue
+npm ci
+npm run check          # lint + build + tests; no agent CLIs or network services needed
 ```
 
-Node ≥ 22.13 (for `node:sqlite`).
+The tests replay recorded harness fixtures, so `claude` and `codex` are only needed to run real jobs
+through `cued` by hand.
 
-CI: the workflow lives at [`docs/ci.yml`](docs/ci.yml) for now; move it to
-`.github/workflows/ci.yml` to enable it (pushing workflow files needs a token with the `workflow` scope).
+CI: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs `npm ci`, lint, build and tests on
+Node 22 and 24 for pushes to `main` and for pull requests, then `npm run bundle` and `npm run smoke`.
 
-journal: this repo uses [djournal](https://www.npmjs.com/package/djournal) (`.agents/`, `AGENTS.md`). Its
-machine-local files (`.djournal.json`, `.journal/`, `.claude/settings.json`) are gitignored; recreate them with
-`journal install --target . --harness claude-code,codex,grok-bot --yes`.
+Releases: only `packages/cli` is published, as `@ctx-engineering/cue`. `npm run bundle`
+([`packages/cli/scripts/bundle.mjs`](packages/cli/scripts/bundle.mjs)) uses esbuild to inline the
+private `@cue/*` packages into `bundle/cue.js` and `bundle/cued.js`; `libeam`, `zod` and `yaml` stay
+real dependencies. The committed `packages/cli/bin/*.js` launchers import the bundle, so npm
+always finds the `cue` and `cued` bins even before `prepack` has built it. `npm run smoke` ([`scripts/smoke-pack.sh`](scripts/smoke-pack.sh)) installs the
+packed tarball into a scratch prefix and runs a job through the installed `cued` and `cue`.
+
+Releases are automated with [semantic-release](https://semantic-release.gitbook.io/), using the same
+policy as djournal ([`scripts/release/policy.mjs`](scripts/release/policy.mjs)):
+
+- PRs are squash-merged and the PR title becomes the commit, so titles must be conventional:
+  `<type>(<scope>): <subject>`, with type one of build, ci, chore, docs, feat, fix, perf, refactor,
+  revert, style or test. CI checks the title.
+- Every push to `main` releases: `feat` bumps the minor version, any other type bumps the patch.
+  A breaking change (`feat!:`, or `BREAKING CHANGE:` in the body) bumps the minor while cue is
+  0.x and the major from 1.0.
+- [`release.yml`](.github/workflows/release.yml) runs check, bundle and smoke, then
+  `npm run release`. It sets the version in `packages/cli/package.json` (in git it stays at the
+  first release; `v*` tags are the source of truth), publishes with npm trusted publishing (OIDC,
+  provenance included), and creates the tag and GitHub Release.
+- Publishing only happens when the repository variable `RELEASE_ENABLED` is `true`. Running the
+  workflow by hand is a dry run that reports the next version.
+
+One-time setup (repository merge settings: squash merging only, with the PR title as the commit
+title, so every commit on `main` follows the policy):
+
+1. After the release setup is merged into `main`, publish 0.1.0 by hand from `main`, because npm
+   only accepts a trusted publisher for an existing package:
+
+   ```sh
+   git switch main && git pull
+   npm login                                       # an owner of the ctx-engineering npm org
+   npm ci && npm run smoke                         # prepack rebuilds and re-bundles
+   npm publish -w @ctx-engineering/cue             # 0.1.0; no provenance for this one
+   ```
+
+2. Tag that same `main` commit, so semantic-release continues from 0.1.0. A tag on a branch commit
+   is not reachable from `main` after a squash merge; without a reachable tag the first automated
+   release would be 1.0.0.
+
+   ```sh
+   git tag v0.1.0 && git push origin v0.1.0
+   ```
+
+3. When the next change is ready to release, add the trusted publisher. Then, within 2 days (an
+   unused trusted publisher expires): run the release workflow by hand (a dry run that also checks
+   npm auth), set `RELEASE_ENABLED=true` (Settings > Secrets and variables > Actions > Variables),
+   and merge.
+
+   ```sh
+   npm install -g npm@latest                       # npm trust needs npm >= 11.15
+   npm trust github @ctx-engineering/cue --repo ctx-engineering/cue --file release.yml --env npm --allow-publish
+   ```
+
+   The same settings can be entered on the package's settings page on npmjs.com (organization
+   `ctx-engineering`, repository `cue`, workflow `release.yml`, environment `npm`, allow `npm publish`). Once
+   releases work, consider setting the package to disallow token publishing.
+
+Repository settings (GitHub, applied 2026-12-08):
+
+- Merging: squash only, with the PR title as the commit title and the PR body as its message;
+  branches are deleted after merge.
+- Ruleset `main`: changes only through PRs; required checks `title`, `check (22)` and
+  `check (24)` from GitHub Actions, on an up-to-date branch; linear history; resolved review
+  threads; no force pushes or deletion. Repository admins can bypass only through a PR, never by
+  pushing directly.
+- Ruleset `release tags`: `v*` tags cannot be moved or deleted (semantic-release creates them).
+- Environment `npm`: deploys only from `main`; `release.yml` runs in it and the npm trusted
+  publisher requires it.
+- Actions: only GitHub-owned actions; the default `GITHUB_TOKEN` is read-only and workflows
+  cannot approve PRs.
+- Security: Dependabot alerts and security updates, secret scanning with push protection, and
+  private vulnerability reporting. [`.github/dependabot.yml`](.github/dependabot.yml) limits
+  Dependabot to security PRs whose titles pass the release policy (`build(deps): ...`).
 
 ## Milestones
 

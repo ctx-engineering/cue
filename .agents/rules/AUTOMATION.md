@@ -9,13 +9,21 @@ Classify each request before acting:
 
 | Class | Examples | Default behavior |
 | --- | --- | --- |
-| Read-only | explain, inspect, review, answer status | Recall or resume only when history matters; do not write a closing entry |
+| Read-only | explain, inspect, review, answer status | Recall the subject before answering investigative questions; skip only for mechanical lookups; do not write a closing entry |
 | Trivial mutation | typo, tiny formatting or config correction | Resume only when context matters; validate; journal only if durable project state changed |
 | Meaningful mutation | feature, fix, migration, behavioral change | Resume; plan when warranted; implement; validate; journal |
 | Durable knowledge | research, decision, canonical documentation | Resume; use the matching supporting skill; journal when work state changed |
 
 Classification requires semantic judgment. File changes alone do not establish
 that a task was meaningful.
+
+Investigative questions ("look into X", "why does Y", "is this intended", "how
+does Z work") need journal evidence even when no file changes: run
+`djournal recall search "<subject>"` and read matching entries before
+answering. Mechanical lookups ("where is X defined", "what does this flag do")
+may skip recall. When a request mainly points at outside material (a link,
+ticket, thread, or log), search after reading it, using its subject rather than
+the prompt's wording.
 
 ## Skill invocation
 
@@ -49,6 +57,9 @@ persisting a journal plan until writes are allowed, and state that limitation.
   The opt-out applies only to the message that contains it, and only when
   `journal: off` starts the message or one of its lines. A mid-sentence
   mention, including pasted text that discusses the opt-out, does not count.
+- On the first substantive request of a session, search the journal for the
+  request's subject before answering, even for read-only work. Later requests
+  follow the classification table.
 - If the resolved journal root's `state.json` selects active work, use `journal-resume`
   when historical context can affect the result.
 - If no active work exists and the request clearly starts a new durable work

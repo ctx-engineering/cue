@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { describeWait, formatStats, parseCommand } from "@cue/cli";
+import { describeWait, formatStats, parseCommand } from "@ctx-engineering/cue";
 
 describe("cli", () => {
   it("parses the verbs", () => {
@@ -7,6 +7,9 @@ describe("cli", () => {
     expect(parseCommand(["logs", "job-20261119-abcdef", "-n", "5"])).toEqual({ kind: "logs", id: "job-20261119-abcdef", lines: 5 });
     expect(parseCommand(["stats", "--json"])).toEqual({ kind: "stats", json: true });
     expect(parseCommand([])).toEqual({ kind: "help" });
+    expect(parseCommand(["--version"])).toEqual({ kind: "version" });
+    expect(parseCommand(["-v"])).toEqual({ kind: "version" });
+    expect(parseCommand(["version"])).toEqual({ kind: "version" });
   });
 
   it("describes why a queued job waits", () => {

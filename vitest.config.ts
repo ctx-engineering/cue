@@ -7,8 +7,9 @@ export default defineConfig({
   resolve: {
     alias: [
       { find: "@cue/daemon/protocol", replacement: fileURLToPath(new URL("./packages/daemon/src/protocol.ts", import.meta.url)) },
-      ...["core", "store", "harness", "router", "daemon", "cli"].map((n) => ({ find: `@cue/${n}`, replacement: pkg(n) })),
+      { find: "@ctx-engineering/cue", replacement: pkg("cli") },
+      ...["core", "store", "harness", "router", "daemon"].map((n) => ({ find: `@cue/${n}`, replacement: pkg(n) })),
     ],
   },
-  test: { include: ["packages/*/test/**/*.test.ts"] },
+  test: { include: ["packages/*/test/**/*.test.ts", "scripts/**/*.test.ts"] },
 });

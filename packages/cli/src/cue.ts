@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { readFile, writeFile } from "node:fs/promises";
-import { createSigner, generateClientKey, parsePrivateKey } from "@cue/core";
+import { createSigner, generateClientKey, parsePrivateKey, VERSION } from "@cue/core";
 import type { Signer } from "@cue/daemon/protocol";
 import { userInfo } from "node:os";
 import { loggerConfig } from "libeam";
@@ -32,6 +32,10 @@ async function signerFromEnv(): Promise<Signer | undefined> {
 
 async function main(): Promise<number> {
   const command = parseCommand(process.argv.slice(2));
+  if (command.kind === "version") {
+    process.stdout.write(`${VERSION}\n`);
+    return 0;
+  }
   if (command.kind === "help") {
     process.stdout.write(`${USAGE}\n`);
     return 0;
