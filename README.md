@@ -222,26 +222,31 @@ policy as djournal ([`scripts/release/policy.mjs`](scripts/release/policy.mjs)):
 - Publishing only happens when the repository variable `RELEASE_ENABLED` is `true`. Running the
   workflow by hand is a dry run that reports the next version.
 
-One-time setup:
+One-time setup (repository merge settings: squash merging only, with the PR title as the commit
+title, so every commit on `main` follows the policy):
 
-1. Publish 0.1.0 by hand, because npm only accepts a trusted publisher for an existing package:
+1. After the release setup is merged into `main`, publish 0.1.0 by hand from `main`, because npm
+   only accepts a trusted publisher for an existing package:
 
    ```sh
+   git switch main && git pull
    npm login                                       # an owner of the ctx-engineering npm org
    npm ci && npm run smoke                         # prepack rebuilds and re-bundles
    npm publish -w @ctx-engineering/cue             # 0.1.0; no provenance for this one
    ```
 
-2. Tag the published commit so semantic-release continues from 0.1.0. Without a tag, its first
+2. Tag that same `main` commit, so semantic-release continues from 0.1.0. A tag on a branch commit
+   is not reachable from `main` after a squash merge; without a reachable tag the first automated
    release would be 1.0.0.
 
    ```sh
    git tag v0.1.0 && git push origin v0.1.0
    ```
 
-3. When the next change is ready to release, add the trusted publisher, then within 2 days set
-   `RELEASE_ENABLED=true` (Settings > Secrets and variables > Actions > Variables) and merge.
-   An unused trusted publisher expires after 2 days.
+3. When the next change is ready to release, add the trusted publisher. Then, within 2 days (an
+   unused trusted publisher expires): run the release workflow by hand (a dry run that also checks
+   npm auth), set `RELEASE_ENABLED=true` (Settings > Secrets and variables > Actions > Variables),
+   and merge.
 
    ```sh
    npm install -g npm@latest                       # npm trust needs npm >= 11.15
