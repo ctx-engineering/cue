@@ -11,5 +11,5 @@ export default defineConfig({
       ...["core", "store", "harness", "router", "daemon"].map((n) => ({ find: `@cue/${n}`, replacement: pkg(n) })),
     ],
   },
-  test: { include: ["packages/*/test/**/*.test.ts"] },
+  test: { include: ["packages/*/test/**/*.test.ts", "scripts/**/*.test.ts"] },
 });

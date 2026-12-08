@@ -202,38 +202,55 @@ Node 22 and 24 for pushes to `main` and for pull requests, then `npm run bundle`
 Releases: only `packages/cli` is published, as `@ctx-engineering/cue`. `npm run bundle`
 ([`packages/cli/scripts/bundle.mjs`](packages/cli/scripts/bundle.mjs)) uses esbuild to inline the
 private `@cue/*` packages into `bundle/cue.js` and `bundle/cued.js`; `libeam`, `zod` and `yaml` stay
-real dependencies. `npm run smoke` ([`scripts/smoke-pack.sh`](scripts/smoke-pack.sh)) installs the
+real dependencies. The committed `packages/cli/bin/*.js` launchers import the bundle, so npm
+always finds the `cue` and `cued` bins even before `prepack` has built it. `npm run smoke` ([`scripts/smoke-pack.sh`](scripts/smoke-pack.sh)) installs the
 packed tarball into a scratch prefix and runs a job through the installed `cued` and `cue`.
 
-To release, bump `version` in `packages/cli/package.json`, merge, then push a matching tag
-(`git tag v0.1.1 && git push origin v0.1.1`). [`release.yml`](.github/workflows/release.yml)
-checks, bundles, smoke-tests, publishes with npm trusted publishing (OIDC, provenance included) and
-creates a GitHub Release. The trusted publisher on npmjs.com names repo `ctx-engineering/cue`,
-workflow `release.yml`, with `npm publish` allowed.
+Releases are automated with [semantic-release](https://semantic-release.gitbook.io/), using the same
+policy as djournal ([`scripts/release/policy.mjs`](scripts/release/policy.mjs)):
 
-First publish (once, by hand, because npm only accepts a trusted publisher for an existing package):
+- PRs are squash-merged and the PR title becomes the commit, so titles must be conventional:
+  `<type>(<scope>): <subject>`, with type one of build, ci, chore, docs, feat, fix, perf, refactor,
+  revert, style or test. CI checks the title.
+- Every push to `main` releases: `feat` bumps the minor version, any other type bumps the patch.
+  A breaking change (`feat!:`, or `BREAKING CHANGE:` in the body) bumps the minor while cue is
+  0.x and the major from 1.0.
+- [`release.yml`](.github/workflows/release.yml) runs check, bundle and smoke, then
+  `npm run release`. It sets the version in `packages/cli/package.json` (in git it stays at the
+  first release; `v*` tags are the source of truth), publishes with npm trusted publishing (OIDC,
+  provenance included), and creates the tag and GitHub Release.
+- Publishing only happens when the repository variable `RELEASE_ENABLED` is `true`. Running the
+  workflow by hand is a dry run that reports the next version.
 
-```sh
-npm login                                         # an owner of the ctx-engineering npm org
-npm ci && npm run smoke                           # prepack rebuilds and re-bundles
-npm publish -w @ctx-engineering/cue               # 0.1.0; no provenance for this one
-```
+One-time setup:
 
-Do not push a `v0.1.0` tag: `release.yml` would fail because that version already exists.
+1. Publish 0.1.0 by hand, because npm only accepts a trusted publisher for an existing package:
 
-Switching to tag releases: set up the trusted publisher only when the next release is ready,
-because a new trusted publisher expires if no publish uses it within 2 days. Bump
-`packages/cli/package.json` to `0.1.1`, merge, then:
+   ```sh
+   npm login                                       # an owner of the ctx-engineering npm org
+   npm ci && npm run smoke                         # prepack rebuilds and re-bundles
+   npm publish -w @ctx-engineering/cue             # 0.1.0; no provenance for this one
+   ```
 
-```sh
-npm install -g npm@latest                         # npm trust needs npm >= 11.15
-npm trust github @ctx-engineering/cue --repo ctx-engineering/cue --file release.yml --allow-publish
-git tag v0.1.1 && git push origin v0.1.1
-```
+2. Tag the published commit so semantic-release continues from 0.1.0. Without a tag, its first
+   release would be 1.0.0.
 
-The same trusted-publisher settings can be entered on the package's settings page on npmjs.com
-(organization `ctx-engineering`, repository `cue`, workflow `release.yml`, allow `npm publish`).
-Once tag releases work, consider setting the package to disallow token publishing.
+   ```sh
+   git tag v0.1.0 && git push origin v0.1.0
+   ```
+
+3. When the next change is ready to release, add the trusted publisher, then within 2 days set
+   `RELEASE_ENABLED=true` (Settings > Secrets and variables > Actions > Variables) and merge.
+   An unused trusted publisher expires after 2 days.
+
+   ```sh
+   npm install -g npm@latest                       # npm trust needs npm >= 11.15
+   npm trust github @ctx-engineering/cue --repo ctx-engineering/cue --file release.yml --allow-publish
+   ```
+
+   The same settings can be entered on the package's settings page on npmjs.com (organization
+   `ctx-engineering`, repository `cue`, workflow `release.yml`, allow `npm publish`). Once
+   releases work, consider setting the package to disallow token publishing.
 
 ## Milestones
 

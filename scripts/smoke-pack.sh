@@ -18,8 +18,8 @@ version="$(node -p "require('$root/packages/cli/package.json').version")"
 tarball="$work/ctx-engineering-cue-$version.tgz"
 [ -f "$tarball" ] || { echo "smoke: tarball not found: $tarball" >&2; exit 1; }
 
-# Nothing but the bundle, README and LICENSE (plus package.json) may ship.
-unexpected="$(tar -tzf "$tarball" | grep -vE '^package/(package\.json|README\.md|LICENSE|bundle/cued?\.js)$' || true)"
+# Nothing but the bin launchers, the bundle, README and LICENSE (plus package.json) may ship.
+unexpected="$(tar -tzf "$tarball" | grep -vE '^package/(package\.json|README\.md|LICENSE|(bin|bundle)/cued?\.js)$' || true)"
 [ -z "$unexpected" ] || { echo "smoke: unexpected files in tarball:" >&2; echo "$unexpected" >&2; exit 1; }
 
 npm install --global --prefix "$work/prefix" "$tarball" --no-audit --no-fund --loglevel=error

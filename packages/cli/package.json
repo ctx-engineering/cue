@@ -22,10 +22,11 @@
     "node": ">=22.13"
   },
   "bin": {
-    "cue": "./bundle/cue.js",
-    "cued": "./bundle/cued.js"
+    "cue": "bin/cue.js",
+    "cued": "bin/cued.js"
   },
   "files": [
+    "bin",
     "bundle",
     "README.md",
     "LICENSE"
