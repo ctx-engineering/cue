@@ -271,7 +271,8 @@ Repository settings (GitHub, applied 2026-12-08):
 - Actions: only GitHub-owned actions; the default `GITHUB_TOKEN` is read-only and workflows
   cannot approve PRs.
 - Security: Dependabot alerts and security updates, secret scanning with push protection, and
-  private vulnerability reporting.
+  private vulnerability reporting. [`.github/dependabot.yml`](.github/dependabot.yml) limits
+  Dependabot to security PRs whose titles pass the release policy (`build(deps): ...`).
 
 ## Milestones
 
