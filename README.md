@@ -250,12 +250,28 @@ title, so every commit on `main` follows the policy):
 
    ```sh
    npm install -g npm@latest                       # npm trust needs npm >= 11.15
-   npm trust github @ctx-engineering/cue --repo ctx-engineering/cue --file release.yml --allow-publish
+   npm trust github @ctx-engineering/cue --repo ctx-engineering/cue --file release.yml --env npm --allow-publish
    ```
 
    The same settings can be entered on the package's settings page on npmjs.com (organization
-   `ctx-engineering`, repository `cue`, workflow `release.yml`, allow `npm publish`). Once
+   `ctx-engineering`, repository `cue`, workflow `release.yml`, environment `npm`, allow `npm publish`). Once
    releases work, consider setting the package to disallow token publishing.
+
+Repository settings (GitHub, applied 2026-12-08):
+
+- Merging: squash only, with the PR title as the commit title and the PR body as its message;
+  branches are deleted after merge.
+- Ruleset `main`: changes only through PRs; required checks `title`, `check (22)` and
+  `check (24)` from GitHub Actions, on an up-to-date branch; linear history; resolved review
+  threads; no force pushes or deletion. Repository admins can bypass only through a PR, never by
+  pushing directly.
+- Ruleset `release tags`: `v*` tags cannot be moved or deleted (semantic-release creates them).
+- Environment `npm`: deploys only from `main`; `release.yml` runs in it and the npm trusted
+  publisher requires it.
+- Actions: only GitHub-owned actions; the default `GITHUB_TOKEN` is read-only and workflows
+  cannot approve PRs.
+- Security: Dependabot alerts and security updates, secret scanning with push protection, and
+  private vulnerability reporting.
 
 ## Milestones
 

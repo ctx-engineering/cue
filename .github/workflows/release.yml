@@ -7,7 +7,7 @@ name: release
 # Publishing only happens when the repository variable RELEASE_ENABLED is 'true'. Running the
 # workflow by hand (workflow_dispatch) does a dry run that reports the next version without
 # publishing. npm auth is trusted publishing (OIDC): the package's trusted publisher on npmjs.com
-# names repo ctx-engineering/cue and workflow release.yml, with `npm publish` allowed.
+# names repo ctx-engineering/cue, workflow release.yml and environment npm, with `npm publish` allowed.
 on:
   push:
     branches: [main]
@@ -21,6 +21,9 @@ concurrency:
 jobs:
   release:
     if: github.event_name == 'workflow_dispatch' || vars.RELEASE_ENABLED == 'true'
+    # The npm environment only deploys from main, and the npm trusted publisher requires it, so a
+    # release.yml edited on another branch cannot publish.
+    environment: npm
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

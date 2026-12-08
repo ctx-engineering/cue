@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
   pull_request:
+permissions:
+  contents: read
 jobs:
   title:
     # PRs are squash-merged with the PR title as the commit, and semantic-release reads it.
