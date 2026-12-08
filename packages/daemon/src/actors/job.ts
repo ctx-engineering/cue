@@ -388,10 +388,9 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
   function post(): void {
     const killedOrDecided = st.verdict !== null || st.killedFor !== null;
     if (!killedOrDecided && st.rateLimit !== null && st.result?.ok !== true) {
-      // Not the job's fault: put it back without spending an attempt and pause the account.
-      event("requeued", { reason: "rate-limit", resetsAt: st.rateLimit.resetsAt });
-      rt.store.requeue({ lease, refundAttempt: true });
-      scheduler.cast({ method: "rateLimited", args: [key, st.rateLimit.resetsAt] });
+      // Not the job's fault: the scheduler pauses the account and then puts the job back without
+      // spending an attempt, in one message, so no scheduling pass can lease it in between.
+      scheduler.cast({ method: "rateLimited", args: [key, st.rateLimit.resetsAt, lease] });
       stop("rate-limited");
       return;
     }

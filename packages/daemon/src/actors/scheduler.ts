@@ -190,10 +190,20 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
       forget((jobId) => jobId === id);
       schedule();
     })
-    .onCast("rateLimited", (pool: string, resetsAt: string | null) => {
+    .onCast("rateLimited", (pool: string, resetsAt: string | null, lease: Lease) => {
+      // Pause first, then requeue: this handler runs to completion before the next tick, so
+      // the requeued job cannot be leased to the pool that just hit its limit.
       const next = recordRateLimit({ state: quotas.get(pool) ?? EMPTY_QUOTA, resetsAt, now: rt.now() });
       quotas.set(pool, next);
       rt.store.setPoolPause({ pool, until: next.pausedUntil });
+      try {
+        rt.store.requeue({ lease, refundAttempt: true });
+        rt.store.appendEvent({ jobId: lease.jobId, type: "requeued", data: { reason: "rate-limit", resetsAt } });
+      } catch (err) {
+        // Lost the lease (e.g. it expired and was reclaimed): the job is already back in the queue.
+        rt.store.appendEvent({ jobId: lease.jobId, type: "requeue-skipped", data: { reason: errorMessage(err) } });
+      }
+      forget((id) => id === lease.jobId);
     })
     .onInfo("down", (msg: { actorRef: ActorRef }) => {
       forget((_id, r) => r.ref.id.id === msg.actorRef.id.id);
