@@ -99,7 +99,7 @@ means "the last message is the report".
 
 | Adapter | Command | Pool `options` | Notes |
 |---|---|---|---|
-| `claude` | `claude -p … --output-format stream-json --verbose` | none | cost, turns, permission denials and rate-limit resets reported |
+| `claude` | `claude -p … --output-format stream-json --verbose` | `permissionMode` (`--permission-mode`, passed through: `acceptEdits`, `auto`, `dontAsk`, `plan`, `bypassPermissions`, …), `allowedTools`, `disallowedTools` (lists of tools or rules such as `Bash(git *)`) | without these, headless Claude Code denies tools that would ask for permission; cost, turns, permission denials and rate-limit resets reported |
 | `codex` | `codex exec --json --skip-git-repo-check -C <workdir> --sandbox … -- <prompt>` | `sandbox` (`workspace-write` default, `read-only`, `danger-full-access`), `bypassSandbox`, `config` (`-c` overrides) | no cost reported, so budgets count Codex jobs as $0; a failed command whose output shows a sandbox refusal is a denial, while refusals Codex only describes in prose (what 0.171 does) add the `possible-sandbox-refusal` flag; usage limits parsed from "try again in …" |
 
 Fixtures under `packages/harness/test/fixtures/<adapter>/` are recorded from real runs and

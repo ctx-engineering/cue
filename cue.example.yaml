@@ -25,6 +25,10 @@ pools:
     concurrency: 2
     rate: { jobs: 20, windowSec: 3600 }
     budget: { usd: 25, windowSec: 86400 }   # pause the pool after $25 of finished jobs per day
+    options:
+      permissionMode: acceptEdits            # claude --permission-mode; without it, tools that ask are denied
+      allowedTools: ["Bash(npm run test:*)", "Bash(git status)"]   # rules that run without asking
+      disallowedTools: ["Bash(git push *)"]                        # rules that are always denied
     # onDenial: flag                        # overrides safety.onDenial for this pool
   - harness: codex
     concurrency: 1

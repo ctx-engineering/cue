@@ -1,6 +1,23 @@
 import { z } from "zod";
 import type { HarnessAdapter, HarnessEvent } from "../harness.js";
 
+/** Pool `options` understood by the Claude Code adapter. */
+export const ClaudeOptionsSchema = z
+  .object({
+    /**
+     * `--permission-mode`, e.g. `acceptEdits`, `auto`, `dontAsk`, `plan` or `bypassPermissions`
+     * (see `claude --help`). Passed through as is, so new modes need no cue release.
+     */
+    permissionMode: z.string().min(1).optional(),
+    /** `--allowedTools`: tools or rules that run without asking, e.g. `Edit`, `Bash(git *)`. */
+    allowedTools: z.array(z.string().min(1)).default([]),
+    /** `--disallowedTools`: tools or rules that are always denied. */
+    disallowedTools: z.array(z.string().min(1)).default([]),
+  })
+  .strict();
+
+export type ClaudeOptions = z.infer<typeof ClaudeOptionsSchema>;
+
 const InitSchema = z.object({
   type: z.literal("system"),
   subtype: z.literal("init"),
@@ -117,13 +134,22 @@ function parseValue(value: unknown, line: string): HarnessEvent[] {
 export const claudeAdapter: HarnessAdapter = {
   id: "claude",
   defaultBin: ["claude"],
+  validateOptions(options) {
+    ClaudeOptionsSchema.parse(options);
+  },
   build({ prompt, pool, resumeSession }) {
+    const opts = ClaudeOptionsSchema.parse(pool.options);
     const bin = pool.bin ?? claudeAdapter.defaultBin;
     const [exe, ...pre] = bin;
     if (exe === undefined) throw new Error("empty bin");
     const argv: [string, ...string[]] = [exe, ...pre, "-p", prompt, "--output-format", "stream-json", "--verbose"];
     if (resumeSession !== null) argv.push("--resume", resumeSession);
     if (pool.model !== undefined) argv.push("--model", pool.model);
+    if (opts.permissionMode !== undefined) argv.push("--permission-mode", opts.permissionMode);
+    // The tool lists are variadic in Claude Code, so they go last: each rule is its own argument
+    // (rules may contain spaces or commas) and nothing positional follows them.
+    if (opts.allowedTools.length > 0) argv.push("--allowedTools", ...opts.allowedTools);
+    if (opts.disallowedTools.length > 0) argv.push("--disallowedTools", ...opts.disallowedTools);
     return { argv, env: {} };
   },
   parseLine(line): readonly HarnessEvent[] {
