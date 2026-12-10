@@ -17,6 +17,33 @@ describe("claude adapter", () => {
     expect(argv).toEqual(["claude", "-p", "hello", "--output-format", "stream-json", "--verbose", "--resume", "s-1", "--model", "some-model"]);
   });
 
+  it("passes permission options, with each tool rule as its own trailing argument", () => {
+    const pool = parseConfig({
+      pools: [
+        {
+          harness: "claude",
+          options: { permissionMode: "acceptEdits", allowedTools: ["Edit", "Bash(npm run test:*)"], disallowedTools: ["Bash(git push *)"] },
+        },
+      ],
+    }).pools[0];
+    if (!pool) throw new Error("no pool");
+    const spec = JobSpecSchema.parse({ prompt: "hello", requester: "bot-a" });
+    const { argv } = claudeAdapter.build({ jobId: newJobId(), spec, prompt: "hello", workdir: "/tmp", pool, resumeSession: null });
+    expect(argv).toEqual([
+      "claude", "-p", "hello", "--output-format", "stream-json", "--verbose",
+      "--permission-mode", "acceptEdits",
+      "--allowedTools", "Edit", "Bash(npm run test:*)",
+      "--disallowedTools", "Bash(git push *)",
+    ]);
+  });
+
+  it("rejects unknown or malformed options at boot", () => {
+    expect(() => claudeAdapter.validateOptions?.({ permissionMode: "acceptEdits", allowedTools: ["Edit"] })).not.toThrow();
+    expect(() => claudeAdapter.validateOptions?.({ permisionMode: "acceptEdits" })).toThrow();
+    expect(() => claudeAdapter.validateOptions?.({ allowedTools: "Edit" })).toThrow();
+    expect(() => claudeAdapter.validateOptions?.({ permissionMode: "" })).toThrow();
+  });
+
   it("parses a recorded successful run", () => {
     const events = fixture("ok");
     expect(events[0]).toMatchObject({ kind: "session", model: "claude-haiku-5-5" });
