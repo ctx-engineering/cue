@@ -1,0 +1,156 @@
+// M5 Phase 0: pins the libeam behaviour across nodes that the multi-host design relies on.
+// Node A runs in this process; node B is a child process so it can be crashed with SIGKILL.
+import { spawn, type ChildProcess } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+import { createActor, createSystem, DistributedCluster, type ActorContext, type ActorRef, type System } from "libeam";
+
+const PEER = fileURLToPath(new URL("./fixtures/libeam-peer.mjs", import.meta.url));
+const COOKIE = "spike-cookie-0123456789abcdef";
+
+async function waitFor<T>(fn: () => Promise<T | undefined> | T | undefined, timeoutMs = 10_000, label = "condition"): Promise<T> {
+  const until = Date.now() + timeoutMs;
+  for (;;) {
+    const v = await fn();
+    if (v !== undefined) return v;
+    if (Date.now() > until) throw new Error(`timed out waiting for ${label}`);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+async function named(lookup: { getActorByName(name: string): Promise<ActorRef | null> }, name: string): Promise<ActorRef> {
+  const ref = await lookup.getActorByName(name);
+  if (ref === null) throw new Error(`${name} not found`);
+  return ref;
+}
+
+const peerOf = (ctx: ActorContext) => named(ctx, "spike.peer");
+
+const log: string[] = [];
+const downs: string[] = [];
+
+const Probe = createActor((ctx, self) =>
+  self
+    .onCall("ping", () => {
+      log.push("ping");
+      return "pong";
+    })
+    // Awaits a remote call inside the handler: does the mailbox stay blocked meanwhile?
+    .onCall("relay", async (ms: number) => {
+      log.push("relay:start");
+      const peer = await peerOf(ctx);
+      await peer.call({ method: "sleep", args: [ms] }, 5000);
+      log.push("relay:end");
+      return "relayed";
+    })
+    // Asks the peer to call `ping` on this actor while this handler waits: a cycle.
+    .onCall("cycle", async () => {
+      log.push("cycle:start");
+      const peer = await peerOf(ctx);
+      const out: unknown = await peer.call({ method: "callBack", args: ["spike.probe"] }, 3000);
+      log.push("cycle:end");
+      return out;
+    })
+    // A handler that awaits only a local timer.
+    .onCall("hold", async (ms: number) => {
+      log.push("hold:start");
+      await new Promise((r) => setTimeout(r, ms));
+      log.push("hold:end");
+      return ms;
+    })
+    .onCall("watchPeer", async () => {
+      ctx.watch(await peerOf(ctx));
+      return true;
+    })
+    .onInfo("down", (msg: { actorRef: ActorRef; reason: unknown }) => {
+      downs.push(`${msg.actorRef.id.systemId}:${JSON.stringify(msg.reason)}`);
+    }),
+);
+
+describe("libeam across two nodes (M5 phase 0)", () => {
+  let a: System | null = null;
+  let b: ChildProcess | null = null;
+
+  afterEach(async () => {
+    b?.kill("SIGKILL");
+    b = null;
+    await a?.shutdown();
+    a = null;
+    log.length = 0;
+    downs.length = 0;
+  });
+
+  async function start(): Promise<{ a: System; probe: ActorRef; port: number }> {
+    const port = 30000 + 3 * Math.floor(Math.random() * 5000);
+    a = await createSystem({
+      type: "distributed",
+      nodeId: "hub",
+      port,
+      bindAddress: "127.0.0.1",
+      advertiseAddress: "127.0.0.1",
+      seedNodes: [],
+      cookie: COOKIE,
+      roles: ["hub"],
+      gossip: { gossipIntervalMs: 100, cleanupIntervalMs: 500, failureTimeoutMs: 1500, gossipFanout: 3, seedNodes: [] },
+    });
+    const probe = a.spawn(Probe, { name: "spike.probe" });
+    const child = spawn(process.execPath, [PEER, String(port + 3), `127.0.0.1:${port + 2}`, COOKIE], { stdio: ["ignore", "pipe", "inherit"] });
+    b = child;
+    await new Promise<void>((resolve, reject) => {
+      child.stdout.on("data", (d: Buffer) => d.toString().includes("ready") && resolve());
+      child.on("exit", (code) => reject(new Error(`peer exited ${code}`)));
+    });
+    const sys = a;
+    await waitFor(async () => ((await sys.getActorByName("spike.peer")) === null ? undefined : true), 10_000, "peer actor");
+    return { a: sys, probe, port };
+  }
+
+  it("keeps an actor's mailbox blocked while its handler awaits a remote call", async () => {
+    const { probe } = await start();
+    const relay = probe.call({ method: "relay", args: [400] }, 5000);
+    await new Promise((r) => setTimeout(r, 50));
+    const ping = probe.call({ method: "ping", args: [] }, 5000);
+    await Promise.all([relay, ping]);
+    expect(log).toEqual(["relay:start", "relay:end", "ping"]);
+  }, 20_000);
+
+  // libeam 0.3.0 hands inbound remote calls straight to handleCall (actor_system.js _handleRpcCall),
+  // bypassing the mailbox: the M1 "one handler at a time" rule holds only for local senders.
+  it("runs a remote call while the actor's handler is suspended (no deadlock on a cycle)", async () => {
+    const { probe } = await start();
+    expect(await probe.call({ method: "cycle", args: [] }, 5000)).toBe("pong");
+    expect(log).toEqual(["cycle:start", "ping", "cycle:end"]);
+  }, 20_000);
+
+  it("interleaves concurrent remote calls into one actor", async () => {
+    const { a } = await start();
+    const peer = await named(a, "spike.peer");
+    await peer.call({ method: "fanIn", args: ["spike.probe", 2, 300] }, 5000);
+    expect(log).toEqual(["hold:start", "hold:start", "hold:end", "hold:end"]);
+  }, 20_000);
+
+  it("propagates roles and metadata through gossip", async () => {
+    const { a } = await start();
+    const cluster = a.cluster;
+    if (!(cluster instanceof DistributedCluster)) throw new Error("expected a distributed cluster");
+    await waitFor(() => (cluster.getMembersByRole("runner").includes("peer") ? true : undefined), 5000, "runner role");
+    expect(cluster.getMembersByRole("hub")).toContain("hub");
+    await waitFor(() => cluster.getMetadata("peer", "pools"), 5000, "metadata");
+    expect(cluster.getMetadata("peer", "pools")).toBe("claude:default");
+  }, 20_000);
+
+  it("delivers down for a watched remote actor when its node crashes", async () => {
+    const { probe, a } = await start();
+    await probe.call({ method: "watchPeer", args: [] }, 5000);
+    const killedAt = Date.now();
+    b?.kill("SIGKILL");
+    await waitFor(() => (downs.length > 0 ? true : undefined), 15_000, "down after crash");
+    const elapsed = Date.now() - killedAt;
+    expect(downs[0]).toMatch(/^peer:/);
+    expect(a.cluster.getMembers()).not.toContain("peer");
+    // Detection comes from libeam's heartbeat (1 s interval, 3 misses, 5 s request timeout), not gossip
+    // failureTimeoutMs: about 5 s here, and not configurable through createSystem in libeam 0.3.0.
+    expect(elapsed).toBeGreaterThan(3000);
+    expect(elapsed).toBeLessThan(10_000);
+  }, 30_000);
+});
