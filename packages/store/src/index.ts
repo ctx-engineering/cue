@@ -68,6 +68,21 @@ export interface LeaseQuery {
    * preferred pool while it has room. Omitted: preference is not enforced.
    */
   readonly available?: readonly string[];
+  /**
+   * Configured lanes. A job in a disabled lane, or in one whose leased and running
+   * jobs already reach its `concurrency`, is skipped. Counted inside the lease's
+   * own transaction, so concurrent callers cannot overshoot a cap.
+   */
+  readonly lanes?: Readonly<Record<string, LaneLimit>>;
+}
+
+export interface LaneLimit {
+  readonly concurrency: number;
+  readonly enabled: boolean;
+}
+
+/** What {@link isEligible} checks: the lease query with lanes already resolved to the blocked ones. */
+export interface EligibilityQuery extends Pick<LeaseQuery, "pool" | "available"> {
   /** Lanes that may not start jobs (disabled or at their concurrency cap). */
   readonly blockedLanes?: readonly string[];
 }
@@ -88,7 +103,7 @@ export interface AuditRecord {
 /** Whether a queued job may be leased by `pool` under a {@link LeaseQuery}. */
 export function isEligible(
   job: { readonly candidates: readonly string[]; readonly lane?: string | undefined },
-  query: Pick<LeaseQuery, "pool" | "available" | "blockedLanes">,
+  query: EligibilityQuery,
 ): boolean {
   const at = job.candidates.indexOf(query.pool);
   if (at < 0) return false;
@@ -129,7 +144,8 @@ export interface Store {
   /**
    * Atomically take the best queued job that can run on `pool` (lowest priority,
    * then oldest), bumping its fence and its attempt counter. See {@link LeaseQuery}
-   * for preference order and lane filtering.
+   * for preference order and lane caps. Returns null while the pool's recorded
+   * pause (see {@link Store.pauseAndRequeue}) lasts past `now`.
    */
   leaseNext(input: LeaseQuery): Lease | null;
   /** Sum of `costUsd` over jobs that finished on `pool` at or after `since` (epoch ms). */
@@ -140,6 +156,13 @@ export interface Store {
   poolPauses(): Readonly<Record<string, number>>;
   /** Records (or with `null` clears) a pool's pause so it survives a restart. */
   setPoolPause(input: { pool: string; until: number | null }): void;
+  /**
+   * A rate limit, in one transaction: pauses `pool` until `until` and hands the
+   * job back to the queue with its attempt refunded, so no lease can take it for
+   * the paused pool in between. The pause is kept even when the lease turns out
+   * to be stale; then {@link StaleLeaseError} is thrown after the commit.
+   */
+  pauseAndRequeue(input: { lease: Lease; pool: string; until: number | null }): void;
   /** Extends a live lease. Throws {@link StaleLeaseError} if the lease was superseded. */
   renewLease(input: { lease: Lease; ttlMs: number; now: number }): Lease;
   /** Write-ahead phase change: recorded before the phase's side effects start. `run` marks the job running. */
@@ -479,6 +502,12 @@ class SqliteStore implements Store {
 
   leaseNext(input: LeaseQuery): Lease | null {
     return tx(this.db, () => {
+      const paused = this.poolPauses()[input.pool];
+      if (paused !== undefined && paused > input.now) return null;
+      const counts = input.lanes === undefined ? {} : this.activeLaneCounts();
+      const blockedLanes = Object.entries(input.lanes ?? {})
+        .filter(([name, lane]) => !lane.enabled || (counts[name] ?? 0) >= lane.concurrency)
+        .map(([name]) => name);
       const rows = this.db
         .prepare(
           `SELECT id, candidates, json_extract(spec, '$.lane') AS lane FROM jobs
@@ -490,7 +519,7 @@ class SqliteStore implements Store {
       let found: string | null = null;
       for (const raw of rows) {
         const row = CandidateRowSchema.parse(raw);
-        if (isEligible({ candidates: row.candidates, lane: row.lane ?? undefined }, input)) {
+        if (isEligible({ candidates: row.candidates, lane: row.lane ?? undefined }, { pool: input.pool, blockedLanes, ...(input.available === undefined ? {} : { available: input.available }) })) {
           found = row.id;
           break;
         }
@@ -554,6 +583,20 @@ class SqliteStore implements Store {
       input.pool,
       input.until,
     );
+  }
+
+  pauseAndRequeue(input: { lease: Lease; pool: string; until: number | null }): void {
+    let stale: StaleLeaseError | null = null;
+    tx(this.db, () => {
+      this.setPoolPause({ pool: input.pool, until: input.until });
+      try {
+        this.requeue({ lease: input.lease, refundAttempt: true });
+      } catch (err) {
+        if (!(err instanceof StaleLeaseError)) throw err;
+        stale = err;
+      }
+    });
+    if (stale !== null) throw stale;
   }
 
   renewLease(input: { lease: Lease; ttlMs: number; now: number }): Lease {

@@ -209,16 +209,47 @@ function storeContract(name: string, open: () => Store) {
       expect(q("claude:b", ["claude:b"])?.jobId).toBe(j);
     });
 
-    it("skips jobs in blocked lanes without blocking others behind them", () => {
+    it("skips jobs in disabled lanes without blocking others behind them", () => {
       const blocked = id();
       const free = id();
       s.insertJob({ id: blocked, spec: spec({ lane: "x", priority: 1 }), candidates: ["claude:a"] });
       s.insertJob({ id: free, spec: spec({ priority: 2 }), candidates: ["claude:a"] });
-      const l = s.leaseNext({ pool: "claude:a", owner: "n", ttlMs: 1000, now: T0, blockedLanes: ["x"] });
+      const l = s.leaseNext({ pool: "claude:a", owner: "n", ttlMs: 1000, now: T0, lanes: { x: { concurrency: 5, enabled: false } } });
       expect(l?.jobId).toBe(free);
       expect(s.activeLaneCounts()).toEqual({});
       expect(lease(s)?.jobId).toBe(blocked);
       expect(s.activeLaneCounts()).toEqual({ x: 1 });
+    });
+
+    it("counts a lane's active jobs inside the lease, up to and not past its cap", () => {
+      const ids = [id(), id(), id()];
+      for (const j of ids) s.insertJob({ id: j, spec: spec({ lane: "x" }), candidates: ["claude:a", "claude:b"] });
+      const lanes = { x: { concurrency: 2, enabled: true } };
+      const q = (pool: string) => s.leaseNext({ pool, owner: "n", ttlMs: 1000, now: T0, lanes });
+      expect(q("claude:a")?.jobId).toBe(ids[0]);
+      expect(q("claude:b")?.jobId).toBe(ids[1]);
+      expect(q("claude:a")).toBeNull();
+      expect(s.activeLaneCounts()).toEqual({ x: 2 });
+    });
+
+    it("leases nothing for a pool while its recorded pause lasts", () => {
+      const j = id();
+      s.insertJob({ id: j, spec: spec(), candidates: ["claude:a"] });
+      s.setPoolPause({ pool: "claude:a", until: T0 + 1000 });
+      expect(s.leaseNext({ pool: "claude:a", owner: "n", ttlMs: 1000, now: T0 })).toBeNull();
+      expect(s.leaseNext({ pool: "claude:a", owner: "n", ttlMs: 1000, now: T0 + 1000 })?.jobId).toBe(j);
+    });
+
+    it("pauses the pool and requeues the job in one step, keeping the pause for a stale lease", () => {
+      const j = id();
+      s.insertJob({ id: j, spec: spec(), candidates: ["claude:a", "claude:b"] });
+      const l = must(lease(s));
+      s.pauseAndRequeue({ lease: l, pool: "claude:a", until: T0 + 60_000 });
+      expect(s.getJob(j)).toMatchObject({ status: "queued", attempt: 0 });
+      expect(s.poolPauses()).toEqual({ "claude:a": T0 + 60_000 });
+      expect(s.leaseNext({ pool: "claude:a", owner: "n", ttlMs: 1000, now: T0 })).toBeNull();
+      expect(() => s.pauseAndRequeue({ lease: l, pool: "claude:b", until: T0 + 5 })).toThrow(StaleLeaseError);
+      expect(s.poolPauses()).toEqual({ "claude:a": T0 + 60_000, "claude:b": T0 + 5 });
     });
 
     it("sums spend per pool inside a window", () => {
