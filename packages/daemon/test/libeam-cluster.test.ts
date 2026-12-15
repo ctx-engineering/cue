@@ -1,4 +1,4 @@
-// M5 Phase 0: pins the libeam behaviour across nodes that the multi-host design relies on.
+// M5 Phase 0: pins the libeam behaviour across nodes that the multi-host design relies on (libeam >= 0.4.0).
 // Node A runs in this process; node B is a child process so it can be crashed with SIGKILL.
 import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -114,19 +114,20 @@ describe("libeam across two nodes (M5 phase 0)", () => {
     expect(log).toEqual(["relay:start", "relay:end", "ping"]);
   }, 20_000);
 
-  // libeam 0.3.0 hands inbound remote calls straight to handleCall (actor_system.js _handleRpcCall),
-  // bypassing the mailbox: the M1 "one handler at a time" rule holds only for local senders.
-  it("runs a remote call while the actor's handler is suspended (no deadlock on a cycle)", async () => {
+  // Since libeam 0.4.0 inbound remote calls go through the mailbox like local ones, so the M1
+  // "one handler at a time" rule holds whatever node the sender is on.
+  it("queues a remote call behind a suspended handler, so a call cycle blocks until it times out", async () => {
     const { probe } = await start();
-    expect(await probe.call({ method: "cycle", args: [] }, 5000)).toBe("pong");
-    expect(log).toEqual(["cycle:start", "ping", "cycle:end"]);
+    await expect(probe.call({ method: "cycle", args: [] }, 5000)).rejects.toThrow(/timed out/);
+    await waitFor(() => (log.includes("ping") ? true : undefined), 5000, "queued ping");
+    expect(log).toEqual(["cycle:start", "ping"]);
   }, 20_000);
 
-  it("interleaves concurrent remote calls into one actor", async () => {
+  it("runs concurrent remote calls into one actor one after the other", async () => {
     const { a } = await start();
     const peer = await named(a, "spike.peer");
     await peer.call({ method: "fanIn", args: ["spike.probe", 2, 300] }, 5000);
-    expect(log).toEqual(["hold:start", "hold:start", "hold:end", "hold:end"]);
+    expect(log).toEqual(["hold:start", "hold:end", "hold:start", "hold:end"]);
   }, 20_000);
 
   it("propagates roles and metadata through gossip", async () => {
