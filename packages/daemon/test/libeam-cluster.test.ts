@@ -58,6 +58,12 @@ const Probe = createActor((ctx, self) =>
       log.push("hold:end");
       return ms;
     })
+    // An async cast handler: the mailbox must await it before the next message (libeam >= 0.5.0).
+    .onCast("holdCast", async (ms: number) => {
+      log.push("cast:start");
+      await new Promise((r) => setTimeout(r, ms));
+      log.push("cast:end");
+    })
     .onCall("watchPeer", async () => {
       ctx.watch(await peerOf(ctx));
       return true;
@@ -128,6 +134,16 @@ describe("libeam across two nodes (M5 phase 0)", () => {
     const peer = await named(a, "spike.peer");
     await peer.call({ method: "fanIn", args: ["spike.probe", 2, 300] }, 5000);
     expect(log).toEqual(["hold:start", "hold:end", "hold:start", "hold:end"]);
+  }, 20_000);
+
+  // cue's scheduler and job actors await the async lease store inside onCast handlers, so two casts
+  // into one actor must not overlap, and a call sent after them must wait for both.
+  it("awaits async cast handlers one at a time, before a later call", async () => {
+    const { probe } = await start();
+    probe.cast({ method: "holdCast", args: [150] });
+    probe.cast({ method: "holdCast", args: [150] });
+    await probe.call({ method: "ping", args: [] }, 5000);
+    expect(log).toEqual(["cast:start", "cast:end", "cast:start", "cast:end", "ping"]);
   }, 20_000);
 
   it("propagates roles and metadata through gossip", async () => {
