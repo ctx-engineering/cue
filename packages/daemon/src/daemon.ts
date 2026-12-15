@@ -53,7 +53,8 @@ export interface Cued {
 export async function startCued(options: CuedOptions): Promise<Cued> {
   const { config } = options;
   ensureDir(config.dataDir);
-  const store = openSqliteStore(join(config.dataDir, "cue.db"));
+  const now = () => Date.now();
+  const store = openSqliteStore(join(config.dataDir, "cue.db"), { origin: config.node.id, now });
   const hooks = options.hooks ?? createScriptHookRunner();
   const rt: Runtime = {
     config,
@@ -66,7 +67,7 @@ export async function startCued(options: CuedOptions): Promise<Cued> {
     pools: poolMap(config),
     baseEnv: options.baseEnv ?? process.env,
     killGraceMs: options.killGraceMs ?? 10_000,
-    now: () => Date.now(),
+    now,
   };
   for (const pool of config.pools) {
     const adapter = rt.adapters.get(pool.harness);
