@@ -240,6 +240,57 @@ export interface Store {
   close(): void;
 }
 
+/**
+ * The operations that change a job's lease or state, or a pool's pause. In a
+ * cluster these are granted by one lease authority (M5: the configured hub), so
+ * callers reach them asynchronously; {@link localLeaseStore} serves them from a
+ * local {@link Store}.
+ */
+export interface LeaseStore {
+  insertJob(input: { id: JobId; spec: JobSpec; candidates: readonly string[]; client?: string | null }): Promise<JobRecord>;
+  leaseNext(input: LeaseQuery): Promise<Lease | null>;
+  renewLease(input: { lease: Lease; ttlMs: number; now: number }): Promise<Lease>;
+  setPhase(input: { lease: Lease; phase: Phase }): Promise<void>;
+  finish(input: { lease: Lease; result: JobResult }): Promise<void>;
+  requeue(input: { lease: Lease; refundAttempt?: boolean }): Promise<void>;
+  pauseAndRequeue(input: { lease: Lease; pool: string; until: number | null }): Promise<void>;
+  requestCancel(id: JobId): Promise<JobRecord | null>;
+  reclaimExpired(now: number): Promise<readonly Lease[]>;
+  setPoolPause(input: { pool: string; until: number | null }): Promise<void>;
+}
+
+export const LEASE_METHODS = [
+  "insertJob",
+  "leaseNext",
+  "renewLease",
+  "setPhase",
+  "finish",
+  "requeue",
+  "pauseAndRequeue",
+  "requestCancel",
+  "reclaimExpired",
+  "setPoolPause",
+] as const satisfies readonly (keyof LeaseStore & keyof Store)[];
+
+/** What every node reads and appends locally: the store without the lease operations. */
+export type HistoryStore = Omit<Store, (typeof LEASE_METHODS)[number]>;
+
+/** Serves the lease operations from a local store (single node, or the hub itself). */
+export function localLeaseStore(store: Store): LeaseStore {
+  return {
+    insertJob: async (input) => store.insertJob(input),
+    leaseNext: async (input) => store.leaseNext(input),
+    renewLease: async (input) => store.renewLease(input),
+    setPhase: async (input) => store.setPhase(input),
+    finish: async (input) => store.finish(input),
+    requeue: async (input) => store.requeue(input),
+    pauseAndRequeue: async (input) => store.pauseAndRequeue(input),
+    requestCancel: async (id) => store.requestCancel(id),
+    reclaimExpired: async (now) => store.reclaimExpired(now),
+    setPoolPause: async (input) => store.setPoolPause(input),
+  };
+}
+
 export const SCHEMA_VERSION = 5;
 
 const AUTH_SCHEMA = `

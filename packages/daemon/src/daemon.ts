@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { createSystem, type System } from "libeam";
 import type { CueConfig } from "@cue/core";
 import type { HarnessAdapter } from "@cue/harness";
-import { openSqliteStore } from "@cue/store";
+import { localLeaseStore, openSqliteStore } from "@cue/store";
 import { Gateway } from "./actors/gateway.js";
 import { Scheduler } from "./actors/scheduler.js";
 import { createScriptHookRunner, type HookRunner } from "./hooks.js";
@@ -59,6 +59,7 @@ export async function startCued(options: CuedOptions): Promise<Cued> {
   const rt: Runtime = {
     config,
     store,
+    leases: localLeaseStore(store),
     adapters: new Map(options.adapters.map((a) => [a.id, a])),
     processes: options.processes ?? createProcessController(config.isolation),
     hooks,

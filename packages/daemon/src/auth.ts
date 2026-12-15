@@ -1,6 +1,6 @@
 import type { KeyObject } from "node:crypto";
 import { parsePublicKey, SignedRequestSchema, verifySignature, type ClientConfig, type ClientVerb, type CueConfig } from "@cue/core";
-import type { Store } from "@cue/store";
+import type { HistoryStore } from "@cue/store";
 
 /** A client error; the message is meant for the person running `cue`. */
 export class GatewayError extends Error {
@@ -41,7 +41,7 @@ export interface Authenticator {
   authenticate(method: ClientVerb, request: unknown, now: number): { caller: Caller; args: readonly unknown[] };
 }
 
-export function createAuthenticator(config: CueConfig, store: Store): Authenticator {
+export function createAuthenticator(config: CueConfig, store: HistoryStore): Authenticator {
   const keys = new Map<string, { key: KeyObject; config: ClientConfig }>();
   for (const [name, client] of Object.entries(config.clients)) keys.set(name, { key: parsePublicKey(client.publicKey), config: client });
   const skewMs = config.auth.clockSkewSec * 1000;
