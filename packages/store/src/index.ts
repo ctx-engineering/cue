@@ -29,6 +29,8 @@ export interface JobRecord {
   readonly createdAt: string;
   readonly startedAt: string | null;
   readonly finishedAt: string | null;
+  /** Node that last leased the job (where its files are); kept after it finishes. */
+  readonly node: string | null;
   readonly cancelRequested: boolean;
   /** Set once the job reaches a terminal status. */
   readonly result: JobResult | null;
@@ -68,6 +70,21 @@ export interface LeaseQuery {
    * preferred pool while it has room. Omitted: preference is not enforced.
    */
   readonly available?: readonly string[];
+  /**
+   * Configured lanes. A job in a disabled lane, or in one whose leased and running
+   * jobs already reach its `concurrency`, is skipped. Counted inside the lease's
+   * own transaction, so concurrent callers cannot overshoot a cap.
+   */
+  readonly lanes?: Readonly<Record<string, LaneLimit>>;
+}
+
+export interface LaneLimit {
+  readonly concurrency: number;
+  readonly enabled: boolean;
+}
+
+/** What {@link isEligible} checks: the lease query with lanes already resolved to the blocked ones. */
+export interface EligibilityQuery extends Pick<LeaseQuery, "pool" | "available"> {
   /** Lanes that may not start jobs (disabled or at their concurrency cap). */
   readonly blockedLanes?: readonly string[];
 }
@@ -85,10 +102,36 @@ export interface AuditRecord {
   readonly jobId: string | null;
 }
 
+/**
+ * One row of the append-only history. Every change to a job, pool pause, event
+ * and audit record is written here in the same transaction as the table it
+ * changes, so the `jobs`, `pool_state`, `events` and `audit` tables are
+ * projections of the history and another store can rebuild them with
+ * {@link Store.applyHistory}. `(origin, seq)` identifies a row across nodes.
+ */
+export interface HistoryRow {
+  /** Node that wrote the row. */
+  readonly origin: string;
+  /** Per-origin sequence, from 1 without gaps. */
+  readonly seq: number;
+  readonly at: string;
+  readonly kind: HistoryKind;
+  readonly jobId: string | null;
+  /**
+   * `job`: the job's full state after the change (lease expiry and holder runtime
+   * excluded: those stay with the lease holder). `pause`: `{ pool, until }`.
+   * `event`: `{ type, data }`. `audit`: the audit record without its local `seq`.
+   */
+  readonly data: unknown;
+}
+
+export const HISTORY_KINDS = ["job", "pause", "event", "audit"] as const;
+export type HistoryKind = (typeof HISTORY_KINDS)[number];
+
 /** Whether a queued job may be leased by `pool` under a {@link LeaseQuery}. */
 export function isEligible(
   job: { readonly candidates: readonly string[]; readonly lane?: string | undefined },
-  query: Pick<LeaseQuery, "pool" | "available" | "blockedLanes">,
+  query: EligibilityQuery,
 ): boolean {
   const at = job.candidates.indexOf(query.pool);
   if (at < 0) return false;
@@ -129,7 +172,8 @@ export interface Store {
   /**
    * Atomically take the best queued job that can run on `pool` (lowest priority,
    * then oldest), bumping its fence and its attempt counter. See {@link LeaseQuery}
-   * for preference order and lane filtering.
+   * for preference order and lane caps. Returns null while the pool's recorded
+   * pause (see {@link Store.pauseAndRequeue}) lasts past `now`.
    */
   leaseNext(input: LeaseQuery): Lease | null;
   /** Sum of `costUsd` over jobs that finished on `pool` at or after `since` (epoch ms). */
@@ -140,6 +184,13 @@ export interface Store {
   poolPauses(): Readonly<Record<string, number>>;
   /** Records (or with `null` clears) a pool's pause so it survives a restart. */
   setPoolPause(input: { pool: string; until: number | null }): void;
+  /**
+   * A rate limit, in one transaction: pauses `pool` until `until` and hands the
+   * job back to the queue with its attempt refunded, so no lease can take it for
+   * the paused pool in between. The pause is kept even when the lease turns out
+   * to be stale; then {@link StaleLeaseError} is thrown after the commit.
+   */
+  pauseAndRequeue(input: { lease: Lease; pool: string; until: number | null }): void;
   /** Extends a live lease. Throws {@link StaleLeaseError} if the lease was superseded. */
   renewLease(input: { lease: Lease; ttlMs: number; now: number }): Lease;
   /** Write-ahead phase change: recorded before the phase's side effects start. `run` marks the job running. */
@@ -174,10 +225,73 @@ export interface Store {
   reclaimExpired(now: number): readonly Lease[];
   appendEvent(input: { jobId: JobId; type: string; data: unknown }): StoredEvent;
   readEvents(input: { jobId: JobId; afterSeq?: number; limit?: number }): readonly StoredEvent[];
+  /** This store's origin: the node id its own history rows carry. */
+  readonly origin: string;
+  /** History rows of `origin` (default: all origins) after `afterSeq`, oldest first. */
+  readHistory(input: { origin?: string; afterSeq?: number; limit?: number }): readonly HistoryRow[];
+  /** Highest seq held per origin. */
+  historyVector(): Readonly<Record<string, number>>;
+  /**
+   * Applies rows written by other stores: each row not yet held is recorded and
+   * projected into its table. Rows already held are skipped, so applying is
+   * idempotent. Returns how many rows were new.
+   */
+  applyHistory(rows: readonly HistoryRow[]): number;
   close(): void;
 }
 
-export const SCHEMA_VERSION = 4;
+/**
+ * The operations that change a job's lease or state, or a pool's pause. In a
+ * cluster these are granted by one lease authority (M5: the configured hub), so
+ * callers reach them asynchronously; {@link localLeaseStore} serves them from a
+ * local {@link Store}.
+ */
+export interface LeaseStore {
+  insertJob(input: { id: JobId; spec: JobSpec; candidates: readonly string[]; client?: string | null }): Promise<JobRecord>;
+  leaseNext(input: LeaseQuery): Promise<Lease | null>;
+  renewLease(input: { lease: Lease; ttlMs: number; now: number }): Promise<Lease>;
+  setPhase(input: { lease: Lease; phase: Phase }): Promise<void>;
+  finish(input: { lease: Lease; result: JobResult }): Promise<void>;
+  requeue(input: { lease: Lease; refundAttempt?: boolean }): Promise<void>;
+  pauseAndRequeue(input: { lease: Lease; pool: string; until: number | null }): Promise<void>;
+  requestCancel(id: JobId): Promise<JobRecord | null>;
+  reclaimExpired(now: number): Promise<readonly Lease[]>;
+  setPoolPause(input: { pool: string; until: number | null }): Promise<void>;
+}
+
+export const LEASE_METHODS = [
+  "insertJob",
+  "leaseNext",
+  "renewLease",
+  "setPhase",
+  "finish",
+  "requeue",
+  "pauseAndRequeue",
+  "requestCancel",
+  "reclaimExpired",
+  "setPoolPause",
+] as const satisfies readonly (keyof LeaseStore & keyof Store)[];
+
+/** What every node reads and appends locally: the store without the lease operations. */
+export type HistoryStore = Omit<Store, (typeof LEASE_METHODS)[number]>;
+
+/** Serves the lease operations from a local store (single node, or the hub itself). */
+export function localLeaseStore(store: Store): LeaseStore {
+  return {
+    insertJob: async (input) => store.insertJob(input),
+    leaseNext: async (input) => store.leaseNext(input),
+    renewLease: async (input) => store.renewLease(input),
+    setPhase: async (input) => store.setPhase(input),
+    finish: async (input) => store.finish(input),
+    requeue: async (input) => store.requeue(input),
+    pauseAndRequeue: async (input) => store.pauseAndRequeue(input),
+    requestCancel: async (id) => store.requestCancel(id),
+    reclaimExpired: async (now) => store.reclaimExpired(now),
+    setPoolPause: async (input) => store.setPoolPause(input),
+  };
+}
+
+export const SCHEMA_VERSION = 5;
 
 const AUTH_SCHEMA = `
 CREATE TABLE IF NOT EXISTS nonces (
@@ -207,6 +321,19 @@ CREATE TABLE IF NOT EXISTS pool_state (
 CREATE INDEX IF NOT EXISTS jobs_finished ON jobs (pool, finished_at) WHERE finished_at IS NOT NULL;
 `;
 
+const HISTORY_SCHEMA = `
+CREATE TABLE IF NOT EXISTS history (
+  origin TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  at TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  job_id TEXT,
+  data TEXT NOT NULL,
+  PRIMARY KEY (origin, seq)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS history_job ON history (job_id) WHERE job_id IS NOT NULL;
+`;
+
 /** Schema of the SQLite store (version {@link SCHEMA_VERSION}). */
 export const SQLITE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS jobs (
@@ -227,7 +354,8 @@ CREATE TABLE IF NOT EXISTS jobs (
   finished_at TEXT,
   result TEXT,
   runtime TEXT,
-  client TEXT
+  client TEXT,
+  node TEXT
 );
 CREATE INDEX IF NOT EXISTS jobs_queue ON jobs (status, priority, created_at);
 CREATE INDEX IF NOT EXISTS jobs_lease ON jobs (lease_expires) WHERE lease_owner IS NOT NULL;
@@ -239,7 +367,7 @@ CREATE TABLE IF NOT EXISTS events (
   data TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS events_job ON events (job_id, seq);
-${POOL_STATE_SCHEMA}${AUTH_SCHEMA}`;
+${POOL_STATE_SCHEMA}${AUTH_SCHEMA}${HISTORY_SCHEMA}`;
 
 /** Parses a JSON text column, then validates it with `schema`. */
 const json = <T extends z.ZodType>(schema: T) =>
@@ -271,6 +399,7 @@ const JobRowSchema = z.object({
   result: json(JobResultSchema).nullable(),
   runtime: json(z.unknown()).nullable(),
   client: z.string().nullable(),
+  node: z.string().nullable(),
 });
 type JobRow = z.infer<typeof JobRowSchema>;
 
@@ -298,6 +427,53 @@ const AuditRowSchema = z.object({
   job_id: z.string().nullable(),
 });
 const VersionRowSchema = z.object({ user_version: z.number() });
+const HistoryRowSchema = z.object({
+  origin: z.string(),
+  seq: z.number(),
+  at: z.string(),
+  kind: z.enum(HISTORY_KINDS),
+  job_id: z.string().nullable(),
+  data: json(z.unknown()),
+});
+const VectorRowSchema = z.object({ origin: z.string(), seq: z.number() });
+
+/** The replicated state of a job: every column but the lease expiry and the holder's runtime. */
+const JobStateSchema = z.object({
+  id: JobIdSchema,
+  spec: JobSpecSchema,
+  status: z.enum(JOB_STATUSES),
+  phase: z.enum(PHASES).nullable(),
+  candidates: z.array(z.string()),
+  pool: z.string().nullable(),
+  priority: z.number(),
+  attempt: z.number(),
+  fence: z.number(),
+  lease_owner: z.string().nullable(),
+  cancel_requested: z.number(),
+  created_at: z.string(),
+  started_at: z.string().nullable(),
+  finished_at: z.string().nullable(),
+  result: JobResultSchema.nullable(),
+  client: z.string().nullable(),
+  node: z.string().nullable(),
+});
+const PauseStateSchema = z.object({ pool: z.string(), until: z.number().nullable() });
+const EventStateSchema = z.object({ type: z.string(), data: z.unknown() });
+const AuditStateSchema = z.object({
+  at: z.string(),
+  client: z.string().nullable(),
+  method: z.string(),
+  ok: z.boolean(),
+  reason: z.string().nullable(),
+  jobId: z.string().nullable(),
+});
+
+/** SQL selecting a job's replicated state as JSON (see {@link JobStateSchema}). */
+const JOB_STATE_SQL = `json_object(
+  'id', id, 'spec', json(spec), 'status', status, 'phase', phase, 'candidates', json(candidates),
+  'pool', pool, 'priority', priority, 'attempt', attempt, 'fence', fence, 'lease_owner', lease_owner,
+  'cancel_requested', cancel_requested, 'created_at', created_at, 'started_at', started_at,
+  'finished_at', finished_at, 'result', json(result), 'client', client, 'node', node)`;
 
 const ACTIVE = `status IN ('leased', 'running')`;
 
@@ -314,6 +490,7 @@ function toRecord(row: JobRow): JobRecord {
     createdAt: row.created_at,
     startedAt: row.started_at,
     finishedAt: row.finished_at,
+    node: row.node,
     cancelRequested: row.cancel_requested !== 0,
     result: row.result,
   };
@@ -331,11 +508,15 @@ function toEvent(row: z.infer<typeof EventRowSchema>): StoredEvent {
   return { seq: row.seq, jobId: row.job_id, at: row.at, type: row.type, data: row.data };
 }
 
-const iso = (ms?: number) => new Date(ms ?? Date.now()).toISOString();
+const isoAt = (ms: number) => new Date(ms).toISOString();
 
 export interface SqliteStoreOptions {
   /** Milliseconds a writer waits on a locked database before failing. Default 5000. */
   readonly busyTimeoutMs?: number;
+  /** Origin of the history rows this store writes: the node id. Default `local`. */
+  readonly origin?: string;
+  /** Clock for timestamps the store writes itself (epoch ms). Default `Date.now`. */
+  readonly now?: () => number;
 }
 
 /** Opens (and migrates) a SQLite store. Use `:memory:` for tests. */
@@ -344,11 +525,13 @@ export function openSqliteStore(path: string, options: SqliteStoreOptions = {}):
   db.exec(`PRAGMA busy_timeout = ${Math.trunc(options.busyTimeoutMs ?? 5000)}`);
   if (path !== ":memory:") db.exec("PRAGMA journal_mode = WAL");
   db.exec("PRAGMA foreign_keys = ON");
-  migrate(db);
-  return new SqliteStore(db);
+  const origin = options.origin ?? "local";
+  const now = options.now ?? Date.now;
+  migrate(db, origin, now);
+  return new SqliteStore(db, origin, now);
 }
 
-function migrate(db: DatabaseSync): void {
+function migrate(db: DatabaseSync, origin: string, now: () => number): void {
   const version = VersionRowSchema.parse(db.prepare("PRAGMA user_version").get()).user_version;
   if (version > SCHEMA_VERSION) {
     throw new Error(`store schema v${version} is newer than this cue (v${SCHEMA_VERSION})`);
@@ -362,13 +545,49 @@ function migrate(db: DatabaseSync): void {
         db.exec("ALTER TABLE jobs ADD COLUMN client TEXT");
         db.exec(AUTH_SCHEMA);
       }
+      if (version >= 1 && version < 5) {
+        db.exec("ALTER TABLE jobs ADD COLUMN node TEXT");
+        // Before M5 a store belonged to one node, so every job that was ever leased ran on this one.
+        db.prepare("UPDATE jobs SET node = COALESCE(lease_owner, ?) WHERE lease_owner IS NOT NULL OR attempt > 0").run(origin);
+        db.exec(HISTORY_SCHEMA);
+        backfillHistory(db, origin, isoAt(now()));
+      }
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     });
   }
 }
 
-/** Runs `fn` in an IMMEDIATE transaction so concurrent writers serialise at BEGIN. */
+/**
+ * Writes history rows for state that predates the history table (schema v4):
+ * every job, recorded pause, event and audit record, in that order.
+ */
+function backfillHistory(db: DatabaseSync, origin: string, at: string): void {
+  let seq = 0;
+  const insert = db.prepare("INSERT INTO history (origin, seq, at, kind, job_id, data) VALUES (?, ?, ?, ?, ?, ?)");
+  for (const raw of db.prepare(`SELECT id, ${JOB_STATE_SQL} AS state FROM jobs ORDER BY rowid`).all()) {
+    const row = z.object({ id: z.string(), state: z.string() }).parse(raw);
+    insert.run(origin, ++seq, at, "job", row.id, row.state);
+  }
+  for (const raw of db.prepare("SELECT pool, paused_until FROM pool_state WHERE paused_until IS NOT NULL ORDER BY pool").all()) {
+    const row = PauseRowSchema.parse(raw);
+    insert.run(origin, ++seq, at, "pause", null, JSON.stringify({ pool: row.pool, until: row.paused_until }));
+  }
+  for (const raw of db.prepare("SELECT * FROM events ORDER BY seq").all()) {
+    const row = EventRowSchema.parse(raw);
+    insert.run(origin, ++seq, row.at, "event", row.job_id, JSON.stringify({ type: row.type, data: row.data }));
+  }
+  for (const raw of db.prepare("SELECT * FROM audit ORDER BY seq").all()) {
+    const a = toAudit(AuditRowSchema.parse(raw));
+    insert.run(origin, ++seq, a.at, "audit", a.jobId, JSON.stringify({ at: a.at, client: a.client, method: a.method, ok: a.ok, reason: a.reason, jobId: a.jobId }));
+  }
+}
+
+/**
+ * Runs `fn` in an IMMEDIATE transaction so concurrent writers serialise at BEGIN.
+ * Inside a transaction already open on `db`, `fn` joins it.
+ */
 function tx<T>(db: DatabaseSync, fn: () => T): T {
+  if (db.isTransaction) return fn();
   db.exec("BEGIN IMMEDIATE");
   try {
     const out = fn();
@@ -381,7 +600,27 @@ function tx<T>(db: DatabaseSync, fn: () => T): T {
 }
 
 class SqliteStore implements Store {
-  constructor(private readonly db: DatabaseSync) {}
+  constructor(
+    private readonly db: DatabaseSync,
+    readonly origin: string,
+    private readonly now: () => number,
+  ) {}
+
+  private iso(): string {
+    return isoAt(this.now());
+  }
+
+  /** Appends one of this store's own history rows; call inside the transaction that made the change. */
+  private append(kind: HistoryKind, jobId: string | null, data: string): void {
+    const row = CountRowSchema.parse(this.db.prepare("SELECT COALESCE(MAX(seq), 0) AS n FROM history WHERE origin = ?").get(this.origin));
+    this.run("INSERT INTO history (origin, seq, at, kind, job_id, data) VALUES (?, ?, ?, ?, ?, ?)", this.origin, row.n + 1, this.iso(), kind, jobId, data);
+  }
+
+  /** Records the job's current replicated state in the history. */
+  private recordJob(id: string): void {
+    const row = z.object({ state: z.string() }).parse(this.db.prepare(`SELECT ${JOB_STATE_SQL} AS state FROM jobs WHERE id = ?`).get(id));
+    this.append("job", id, row.state);
+  }
 
   private run(sql: string, ...params: SQLInputValue[]): number {
     return Number(this.db.prepare(sql).run(...params).changes);
@@ -405,15 +644,20 @@ class SqliteStore implements Store {
   }
 
   insertJob(input: { id: JobId; spec: JobSpec; candidates: readonly string[]; client?: string | null }): JobRecord {
+    return tx(this.db, () => this.insertJobTx(input));
+  }
+
+  private insertJobTx(input: { id: JobId; spec: JobSpec; candidates: readonly string[]; client?: string | null }): JobRecord {
     this.run(
       `INSERT INTO jobs (id, spec, status, candidates, priority, created_at, client) VALUES (?, ?, 'queued', ?, ?, ?, ?)`,
       input.id,
       JSON.stringify(input.spec),
       JSON.stringify(input.candidates),
       input.spec.priority,
-      iso(),
+      this.iso(),
       input.client ?? null,
     );
+    this.recordJob(input.id);
     const row = this.job(input.id);
     if (!row) throw new Error(`insert of ${input.id} did not persist`);
     return toRecord(row);
@@ -432,10 +676,14 @@ class SqliteStore implements Store {
   }
 
   appendAudit(input: { client: string | null; method: string; ok: boolean; reason: string | null; jobId: string | null }): AuditRecord {
-    const row = this.db
-      .prepare(`INSERT INTO audit (at, client, method, ok, reason, job_id) VALUES (?, ?, ?, ?, ?, ?) RETURNING *`)
-      .get(iso(), input.client, input.method, input.ok ? 1 : 0, input.reason, input.jobId);
-    return toAudit(AuditRowSchema.parse(row));
+    return tx(this.db, () => {
+      const row = this.db
+        .prepare(`INSERT INTO audit (at, client, method, ok, reason, job_id) VALUES (?, ?, ?, ?, ?, ?) RETURNING *`)
+        .get(this.iso(), input.client, input.method, input.ok ? 1 : 0, input.reason, input.jobId);
+      const a = toAudit(AuditRowSchema.parse(row));
+      this.append("audit", a.jobId, JSON.stringify({ at: a.at, client: a.client, method: a.method, ok: a.ok, reason: a.reason, jobId: a.jobId }));
+      return a;
+    });
   }
 
   readAudit(input: { limit?: number; client?: string }): readonly AuditRecord[] {
@@ -479,6 +727,12 @@ class SqliteStore implements Store {
 
   leaseNext(input: LeaseQuery): Lease | null {
     return tx(this.db, () => {
+      const paused = this.poolPauses()[input.pool];
+      if (paused !== undefined && paused > input.now) return null;
+      const counts = input.lanes === undefined ? {} : this.activeLaneCounts();
+      const blockedLanes = Object.entries(input.lanes ?? {})
+        .filter(([name, lane]) => !lane.enabled || (counts[name] ?? 0) >= lane.concurrency)
+        .map(([name]) => name);
       const rows = this.db
         .prepare(
           `SELECT id, candidates, json_extract(spec, '$.lane') AS lane FROM jobs
@@ -490,7 +744,7 @@ class SqliteStore implements Store {
       let found: string | null = null;
       for (const raw of rows) {
         const row = CandidateRowSchema.parse(raw);
-        if (isEligible({ candidates: row.candidates, lane: row.lane ?? undefined }, input)) {
+        if (isEligible({ candidates: row.candidates, lane: row.lane ?? undefined }, { pool: input.pool, blockedLanes, ...(input.available === undefined ? {} : { available: input.available }) })) {
           found = row.id;
           break;
         }
@@ -499,12 +753,14 @@ class SqliteStore implements Store {
       const expires = input.now + input.ttlMs;
       this.run(
         `UPDATE jobs SET status = 'leased', pool = ?, phase = NULL, fence = fence + 1, attempt = attempt + 1,
-           lease_owner = ?, lease_expires = ?, runtime = NULL WHERE id = ?`,
+           lease_owner = ?, node = ?, lease_expires = ?, runtime = NULL WHERE id = ?`,
         input.pool,
+        input.owner,
         input.owner,
         expires,
         found,
       );
+      this.recordJob(found);
       const updated = this.job(found);
       if (!updated) throw new Error(`leased job ${found} vanished`);
       return toLease(updated);
@@ -518,7 +774,7 @@ class SqliteStore implements Store {
           `SELECT SUM(json_extract(result, '$.costUsd')) AS total FROM jobs
            WHERE pool = ? AND finished_at IS NOT NULL AND finished_at >= ?`,
         )
-        .get(input.pool, iso(input.since)),
+        .get(input.pool, isoAt(input.since)),
     );
     return row.total ?? 0;
   }
@@ -548,12 +804,33 @@ class SqliteStore implements Store {
   }
 
   setPoolPause(input: { pool: string; until: number | null }): void {
+    tx(this.db, () => {
+      this.projectPause(input.pool, input.until);
+      this.append("pause", null, JSON.stringify({ pool: input.pool, until: input.until }));
+    });
+  }
+
+  private projectPause(pool: string, until: number | null): void {
     this.run(
       `INSERT INTO pool_state (pool, paused_until) VALUES (?, ?)
        ON CONFLICT (pool) DO UPDATE SET paused_until = excluded.paused_until`,
-      input.pool,
-      input.until,
+      pool,
+      until,
     );
+  }
+
+  pauseAndRequeue(input: { lease: Lease; pool: string; until: number | null }): void {
+    let stale: StaleLeaseError | null = null;
+    tx(this.db, () => {
+      this.setPoolPause({ pool: input.pool, until: input.until });
+      try {
+        this.requeue({ lease: input.lease, refundAttempt: true });
+      } catch (err) {
+        if (!(err instanceof StaleLeaseError)) throw err;
+        stale = err;
+      }
+    });
+    if (stale !== null) throw stale;
   }
 
   renewLease(input: { lease: Lease; ttlMs: number; now: number }): Lease {
@@ -563,31 +840,40 @@ class SqliteStore implements Store {
   }
 
   setPhase(input: { lease: Lease; phase: Phase }): void {
-    if (input.phase === "run") {
-      this.fenced(input.lease, `phase = ?, status = 'running', started_at = COALESCE(started_at, ?)`, input.phase, iso());
-    } else {
-      this.fenced(input.lease, "phase = ?", input.phase);
-    }
+    tx(this.db, () => {
+      if (input.phase === "run") {
+        this.fenced(input.lease, `phase = ?, status = 'running', started_at = COALESCE(started_at, ?)`, input.phase, this.iso());
+      } else {
+        this.fenced(input.lease, "phase = ?", input.phase);
+      }
+      this.recordJob(input.lease.jobId);
+    });
   }
 
   finish(input: { lease: Lease; result: JobResult }): void {
     if (!isTerminal(input.result.status)) throw new Error(`finish needs a terminal status, got ${input.result.status}`);
-    this.fenced(
-      input.lease,
-      `status = ?, phase = 'done', finished_at = ?, result = ?, lease_owner = NULL, lease_expires = NULL`,
-      input.result.status,
-      input.result.finishedAt,
-      JSON.stringify(input.result),
-    );
+    tx(this.db, () => {
+      this.fenced(
+        input.lease,
+        `status = ?, phase = 'done', finished_at = ?, result = ?, lease_owner = NULL, lease_expires = NULL`,
+        input.result.status,
+        input.result.finishedAt,
+        JSON.stringify(input.result),
+      );
+      this.recordJob(input.lease.jobId);
+    });
   }
 
   requeue(input: { lease: Lease; refundAttempt?: boolean }): void {
-    this.fenced(
-      input.lease,
-      `status = 'queued', phase = NULL, pool = NULL, fence = fence + 1, lease_owner = NULL, lease_expires = NULL,
-       runtime = NULL, attempt = attempt - ?`,
-      input.refundAttempt ? 1 : 0,
-    );
+    tx(this.db, () => {
+      this.fenced(
+        input.lease,
+        `status = 'queued', phase = NULL, pool = NULL, fence = fence + 1, lease_owner = NULL, lease_expires = NULL,
+         runtime = NULL, attempt = attempt - ?`,
+        input.refundAttempt ? 1 : 0,
+      );
+      this.recordJob(input.lease.jobId);
+    });
   }
 
   requestCancel(id: JobId): JobRecord | null {
@@ -595,7 +881,7 @@ class SqliteStore implements Store {
       const row = this.job(id);
       if (!row) return null;
       if (row.status === "queued") {
-        const now = iso();
+        const now = this.iso();
         const result: JobResult = {
           id,
           status: "cancelled",
@@ -617,8 +903,10 @@ class SqliteStore implements Store {
           JSON.stringify(result),
           id,
         );
-      } else if (!isTerminal(row.status)) {
+        this.recordJob(id);
+      } else if (!isTerminal(row.status) && !row.cancel_requested) {
         this.run(`UPDATE jobs SET cancel_requested = 1 WHERE id = ?`, id);
+        this.recordJob(id);
       }
       const updated = this.job(id);
       return updated ? toRecord(updated) : null;
@@ -669,7 +957,7 @@ class SqliteStore implements Store {
             permissionDenials: 0,
             flags: ["lease-expired"],
             startedAt: row.started_at,
-            finishedAt: iso(now),
+            finishedAt: isoAt(now),
           };
           this.fenced(
             lease,
@@ -678,6 +966,7 @@ class SqliteStore implements Store {
             result.finishedAt,
             JSON.stringify(result),
           );
+          this.recordJob(lease.jobId);
         } else {
           this.requeue({ lease });
         }
@@ -687,10 +976,122 @@ class SqliteStore implements Store {
   }
 
   appendEvent(input: { jobId: JobId; type: string; data: unknown }): StoredEvent {
+    return tx(this.db, () => {
+      const e = this.projectEvent(input.jobId, this.iso(), input.type, input.data);
+      this.append("event", e.jobId, JSON.stringify({ type: e.type, data: e.data }));
+      return e;
+    });
+  }
+
+  private projectEvent(jobId: string, at: string, type: string, data: unknown): StoredEvent {
     const row = this.db
       .prepare(`INSERT INTO events (job_id, at, type, data) VALUES (?, ?, ?, ?) RETURNING *`)
-      .get(input.jobId, iso(), input.type, JSON.stringify(input.data ?? null));
+      .get(jobId, at, type, JSON.stringify(data ?? null));
     return toEvent(EventRowSchema.parse(row));
+  }
+
+  readHistory(input: { origin?: string; afterSeq?: number; limit?: number }): readonly HistoryRow[] {
+    const limit = Math.max(1, Math.trunc(input.limit ?? 1000));
+    const rows =
+      input.origin === undefined
+        ? this.db.prepare("SELECT * FROM history WHERE seq > ? ORDER BY origin, seq LIMIT ?").all(input.afterSeq ?? 0, limit)
+        : this.db.prepare("SELECT * FROM history WHERE origin = ? AND seq > ? ORDER BY seq LIMIT ?").all(input.origin, input.afterSeq ?? 0, limit);
+    return rows.map((raw) => {
+      const r = HistoryRowSchema.parse(raw);
+      return { origin: r.origin, seq: r.seq, at: r.at, kind: r.kind, jobId: r.job_id, data: r.data };
+    });
+  }
+
+  historyVector(): Readonly<Record<string, number>> {
+    const out: Record<string, number> = {};
+    for (const raw of this.db.prepare("SELECT origin, MAX(seq) AS seq FROM history GROUP BY origin").all()) {
+      const r = VectorRowSchema.parse(raw);
+      out[r.origin] = r.seq;
+    }
+    return out;
+  }
+
+  applyHistory(rows: readonly HistoryRow[]): number {
+    return tx(this.db, () => {
+      let added = 0;
+      for (const row of rows) {
+        const inserted = this.run(
+          "INSERT OR IGNORE INTO history (origin, seq, at, kind, job_id, data) VALUES (?, ?, ?, ?, ?, ?)",
+          row.origin,
+          row.seq,
+          row.at,
+          row.kind,
+          row.jobId,
+          JSON.stringify(row.data ?? null),
+        );
+        if (inserted === 0) continue;
+        added++;
+        this.project(row);
+      }
+      return added;
+    });
+  }
+
+  /** Applies one history row to its table. */
+  private project(row: HistoryRow): void {
+    switch (row.kind) {
+      case "job": {
+        const j = JobStateSchema.parse(row.data);
+        this.run(
+          `INSERT INTO jobs (id, spec, status, phase, candidates, pool, priority, attempt, fence, lease_owner,
+             cancel_requested, created_at, started_at, finished_at, result, client, node)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (id) DO UPDATE SET spec = excluded.spec, status = excluded.status, phase = excluded.phase,
+             candidates = excluded.candidates, pool = excluded.pool, priority = excluded.priority,
+             attempt = excluded.attempt, fence = excluded.fence, lease_owner = excluded.lease_owner,
+             cancel_requested = excluded.cancel_requested, created_at = excluded.created_at,
+             started_at = excluded.started_at, finished_at = excluded.finished_at, result = excluded.result,
+             client = excluded.client, node = excluded.node`,
+          j.id,
+          JSON.stringify(j.spec),
+          j.status,
+          j.phase,
+          JSON.stringify(j.candidates),
+          j.pool,
+          j.priority,
+          j.attempt,
+          j.fence,
+          j.lease_owner,
+          j.cancel_requested,
+          j.created_at,
+          j.started_at,
+          j.finished_at,
+          j.result === null ? null : JSON.stringify(j.result),
+          j.client,
+          j.node,
+        );
+        return;
+      }
+      case "pause": {
+        const p = PauseStateSchema.parse(row.data);
+        this.projectPause(p.pool, p.until);
+        return;
+      }
+      case "event": {
+        if (row.jobId === null) throw new Error(`event row ${row.origin}/${row.seq} has no job`);
+        const e = EventStateSchema.parse(row.data);
+        this.projectEvent(row.jobId, row.at, e.type, e.data);
+        return;
+      }
+      case "audit": {
+        const a = AuditStateSchema.parse(row.data);
+        this.run(
+          "INSERT INTO audit (at, client, method, ok, reason, job_id) VALUES (?, ?, ?, ?, ?, ?)",
+          a.at,
+          a.client,
+          a.method,
+          a.ok ? 1 : 0,
+          a.reason,
+          a.jobId,
+        );
+        return;
+      }
+    }
   }
 
   readEvents(input: { jobId: JobId; afterSeq?: number; limit?: number }): readonly StoredEvent[] {

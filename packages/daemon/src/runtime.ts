@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { poolKey, type CueConfig, type JobId, type PoolConfig } from "@cue/core";
 import type { HarnessAdapter } from "@cue/harness";
-import type { Store } from "@cue/store";
+import type { HistoryStore, LeaseStore } from "@cue/store";
 import type { HookRunner } from "./hooks.js";
 import type { Notify } from "./notify.js";
 import type { ProcessController } from "./process.js";
@@ -10,7 +10,10 @@ import type { ProcessController } from "./process.js";
 /** Everything the actors share. Built once by {@link startCued}; actors receive it as a spawn arg. */
 export interface Runtime {
   readonly config: CueConfig;
-  readonly store: Store;
+  /** This node's copy of the history: reads, events and audit. */
+  readonly store: HistoryStore;
+  /** Lease and job-state changes, granted by the lease authority. */
+  readonly leases: LeaseStore;
   readonly adapters: ReadonlyMap<string, HarnessAdapter>;
   readonly processes: ProcessController;
   readonly hooks: HookRunner;

@@ -120,10 +120,10 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
   }
 
   /** Runs a step; a lost lease stops the attempt, anything else fails the job through the normal phases. */
-  function guard(step: () => void): void {
+  async function guard(step: () => void | Promise<void>): Promise<void> {
     if (stopped) return;
     try {
-      step();
+      await step();
     } catch (err) {
       if (err instanceof StaleLeaseError) {
         // Someone else owns the job now; make sure our harness doesn't keep working on it.
@@ -137,7 +137,7 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
       try {
         if (st.verdict === null) {
           st = { ...st, verdict: "failed", error: errorMessage(err) };
-          finalize();
+          await finalize();
         } else {
           stop("error");
         }
@@ -172,10 +172,10 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
 
   // --- prepare ---------------------------------------------------------------
 
-  function prepare(): void {
+  async function prepare(): Promise<void> {
     const s = spec();
     const rec = rt.store.getJob(id);
-    rt.store.setPhase({ lease, phase: "prepare" });
+    await rt.leases.setPhase({ lease, phase: "prepare" });
     st = freshAttempt();
     ensureDir(paths.dir);
     writeJson(paths.jobJson, { id, attempt: rec?.attempt ?? null, pool: key, spec: s });
@@ -200,7 +200,7 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
       .then((p) => send("prepared", p));
   }
 
-  function onPrepared(p: Prepared): void {
+  async function onPrepared(p: Prepared): Promise<void> {
     busy = false;
     st = {
       ...st,
@@ -217,13 +217,13 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
       st = { ...st, verdict: "cancelled", error: "cancelled before the harness started" };
     }
     persist();
-    if (st.verdict !== null) post();
-    else startRun();
+    if (st.verdict !== null) await post();
+    else await startRun();
   }
 
   // --- run -------------------------------------------------------------------
 
-  function startRun(): void {
+  async function startRun(): Promise<void> {
     if (!adapter) throw new Error(`no adapter registered for harness ${pool.harness}`);
     const s = spec();
     const workdir = st.workdir ?? paths.dir;
@@ -232,7 +232,7 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
     for (const [k, v] of Object.entries(rt.baseEnv)) if (v !== undefined) env[k] = v;
     Object.assign(env, pool.env, st.env, inv.env, { CUE_JOB_ID: id });
 
-    rt.store.setPhase({ lease, phase: "run" });
+    await rt.leases.setPhase({ lease, phase: "run" });
     rmSync(paths.exitCode, { force: true });
     const handle = rt.processes.start({
       jobId: id,
@@ -250,10 +250,10 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
     tail = tailLines(paths.stdout, 0);
   }
 
-  function resumeRun(): void {
+  async function resumeRun(): Promise<void> {
     if (st.handle === null) {
       // Crashed between recording the phase and starting the process.
-      startRun();
+      await startRun();
       return;
     }
     tail = tailLines(paths.stdout, st.offset);
@@ -314,7 +314,7 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
     event("killing", { reason });
   }
 
-  function poll(): void {
+  async function poll(): Promise<void> {
     const handle = st.handle;
     if (tail === null || handle === null) return;
     const before = tail.offset;
@@ -342,7 +342,7 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
     if (status.kind === "gone" && st.killedFor === null) st = { ...st, error: "harness process disappeared without an exit code" };
     tail = null;
     persist();
-    post();
+    await post();
   }
 
   // --- post ------------------------------------------------------------------
@@ -385,7 +385,7 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
     };
   }
 
-  function post(): void {
+  async function post(): Promise<void> {
     const killedOrDecided = st.verdict !== null || st.killedFor !== null;
     if (!killedOrDecided && st.rateLimit !== null && st.result?.ok !== true) {
       // Not the job's fault: the scheduler pauses the account and then puts the job back without
@@ -394,7 +394,7 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
       stop("rate-limited");
       return;
     }
-    rt.store.setPhase({ lease, phase: "post" });
+    await rt.leases.setPhase({ lease, phase: "post" });
     writeJson(paths.resultJson, buildResult(decide()));
     busy = true;
     runHooks("postRun", rt.config.hooks.postRun, st.workdir ?? paths.dir, paths.resultJson)
@@ -403,20 +403,20 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
       .then((failures) => send("posted", failures));
   }
 
-  function onPosted(failures: readonly string[]): void {
+  async function onPosted(failures: readonly string[]): Promise<void> {
     busy = false;
     if (failures.length > 0) {
       st = { ...st, flags: [...st.flags, "postRun-hook-failed"] };
       event("hook-failed", { point: "postRun", errors: failures });
     }
     persist();
-    finalize();
+    await finalize();
   }
 
   // --- finalize --------------------------------------------------------------
 
-  function finalize(): void {
-    rt.store.setPhase({ lease, phase: "finalize" });
+  async function finalize(): Promise<void> {
+    await rt.leases.setPhase({ lease, phase: "finalize" });
     ensureDir(paths.dir);
     writeJson(paths.resultJson, buildResult(decide()));
     persist();
@@ -427,12 +427,12 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
       .then((failures) => send("completed", failures));
   }
 
-  function onCompleted(failures: readonly string[]): void {
+  async function onCompleted(failures: readonly string[]): Promise<void> {
     busy = false;
     if (failures.length > 0) event("hook-failed", { point: "onComplete", errors: failures });
     const result = buildResult(decide(), failures.length > 0 ? ["onComplete-hook-failed"] : []);
     writeJson(paths.resultJson, result);
-    rt.store.finish({ lease, result });
+    await rt.leases.finish({ lease, result });
     event("finished", { status: result.status, flags: result.flags });
     void rt.notify({ result, jobDir: paths.dir, resultPath: paths.resultJson });
     stop("finished");
@@ -440,7 +440,7 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
 
   // --- driver ----------------------------------------------------------------
 
-  function begin(): void {
+  async function begin(): Promise<void> {
     const rec = rt.store.getJob(id);
     if (!rec || rec.phase === "done") {
       stop("gone");
@@ -448,34 +448,34 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
     }
     if (rec.phase === null && rec.attempt > rt.config.limits.maxAttempts) {
       st = { ...freshAttempt(), verdict: "failed", error: `gave up after ${rt.config.limits.maxAttempts} attempts` };
-      finalize();
+      await finalize();
       return;
     }
     switch (rec.phase) {
       case null:
       case "prepare":
-        prepare();
+        await prepare();
         return;
       case "run":
-        resumeRun();
+        await resumeRun();
         return;
       case "post":
         // Re-run post hooks: they must be idempotent.
-        post();
+        await post();
         return;
       case "finalize":
-        finalize();
+        await finalize();
         return;
     }
   }
 
-  function tick(): void {
-    if (lease.expiresAt - rt.now() < ttlMs / 2) lease = rt.store.renewLease({ lease, ttlMs, now: rt.now() });
+  async function tick(): Promise<void> {
+    if (lease.expiresAt - rt.now() < ttlMs / 2) lease = await rt.leases.renewLease({ lease, ttlMs, now: rt.now() });
     if (busy) {
       if (!st.cancelSeen && rt.store.getJob(id)?.cancelRequested) st = { ...st, cancelSeen: true };
       return;
     }
-    poll();
+    await poll();
   }
 
   self.sendInterval({ method: "tick", args: [] }, rt.config.limits.tickMs);

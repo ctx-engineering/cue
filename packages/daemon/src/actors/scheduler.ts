@@ -55,11 +55,11 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
   const count = (pool: string) => [...running.values()].filter((r) => r.pool === pool).length;
 
   /** Starts a JobActor for `lease`. Returns false, after handing the job back, when that isn't possible. */
-  function spawnJob(lease: Lease, pool: string): boolean {
+  async function spawnJob(lease: Lease, pool: string): Promise<boolean> {
     const cfg = rt.pools.get(pool);
     if (!cfg) {
       rt.store.appendEvent({ jobId: lease.jobId, type: "error", data: { message: `unknown pool ${pool}` } });
-      rt.store.requeue({ lease, refundAttempt: true });
+      await rt.leases.requeue({ lease, refundAttempt: true });
       return false;
     }
     let ref: ActorRef;
@@ -68,7 +68,7 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
     } catch (err) {
       // Typically the system is shutting down: hand the job back rather than let its lease expire.
       rt.store.appendEvent({ jobId: lease.jobId, type: "error", data: { message: `spawn failed: ${errorMessage(err)}` } });
-      rt.store.requeue({ lease, refundAttempt: true });
+      await rt.leases.requeue({ lease, refundAttempt: true });
       return false;
     }
     ctx.watch(ref);
@@ -77,14 +77,14 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
   }
 
   /** Re-attaches to jobs this node held before a restart. */
-  function adopt(): void {
+  async function adopt(): Promise<void> {
     const ttlMs = rt.config.limits.leaseTtlSec * 1000;
     for (const held of rt.store.activeLeases(rt.owner)) {
       if (running.has(held.jobId)) continue;
       try {
-        const lease = rt.store.renewLease({ lease: held, ttlMs, now: rt.now() });
+        const lease = await rt.leases.renewLease({ lease: held, ttlMs, now: rt.now() });
         rt.store.appendEvent({ jobId: lease.jobId, type: "adopted", data: { owner: rt.owner } });
-        spawnJob(lease, held.pool);
+        await spawnJob(lease, held.pool);
       } catch (err) {
         rt.store.appendEvent({ jobId: held.jobId, type: "error", data: { message: `adopt failed: ${errorMessage(err)}` } });
       }
@@ -132,21 +132,14 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
     return reasons;
   }
 
-  function blockedLanes(counts: Readonly<Record<string, number>>): string[] {
-    return Object.entries(rt.config.lanes)
-      .filter(([name, lane]) => !lane.enabled || (counts[name] ?? 0) >= lane.concurrency)
-      .map(([name]) => name);
-  }
-
-  function schedule(): void {
+  async function schedule(): Promise<void> {
     const now = rt.now();
-    for (const lease of rt.store.reclaimExpired(now)) {
+    for (const lease of await rt.leases.reclaimExpired(now)) {
       running.delete(lease.jobId);
       rt.store.appendEvent({ jobId: lease.jobId, type: "lease-expired", data: { owner: lease.owner, fence: lease.fence } });
     }
     const overSpent = overSpentPools(now);
     const available = (key: string): boolean => blocker(key, now, overSpent) === null;
-    const laneCounts: Record<string, number> = { ...rt.store.activeLaneCounts() };
     const ttlMs = rt.config.limits.leaseTtlSec * 1000;
 
     // Repeat until no pool can take anything: a pool filling up can make jobs
@@ -155,22 +148,20 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
       progress = false;
       for (const key of rt.pools.keys()) {
         if (!available(key)) continue;
-        const lease = rt.store.leaseNext({
+        const lease = await rt.leases.leaseNext({
           pool: key,
           owner: rt.owner,
           ttlMs,
           now,
           available: [...rt.pools.keys()].filter(available),
-          blockedLanes: blockedLanes(laneCounts),
+          lanes: rt.config.lanes,
         });
         if (lease === null) continue;
         const pool = rt.pools.get(key);
         quotas.set(key, recordStart({ state: quotas.get(key) ?? EMPTY_QUOTA, rule: pool?.rate, now }));
-        const lane = rt.store.getJob(lease.jobId)?.spec.lane;
-        if (lane !== undefined) laneCounts[lane] = (laneCounts[lane] ?? 0) + 1;
         rt.store.appendEvent({ jobId: lease.jobId, type: "leased", data: { pool: key, fence: lease.fence } });
         // A failed spawn (shutdown) ends this pass instead of leasing the same job again.
-        if (!spawnJob(lease, key)) return;
+        if (!(await spawnJob(lease, key))) return;
         progress = true;
       }
     }
@@ -180,24 +171,25 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
     for (const [id, r] of running) if (match(id, r)) running.delete(id);
   }
 
-  adopt();
+  // Adopt before the first tick: the cast is queued ahead of every interval message.
+  ctx.self.cast({ method: "adopt", args: [] });
   self.sendInterval({ method: "tick", args: [] }, rt.config.limits.tickMs);
 
   return self
+    .onCast("adopt", () => adopt())
     .onCast("tick", () => schedule())
     .onCast("poke", () => schedule())
-    .onCast("jobDone", (id: JobId) => {
+    .onCast("jobDone", async (id: JobId) => {
       forget((jobId) => jobId === id);
-      schedule();
+      await schedule();
     })
-    .onCast("rateLimited", (pool: string, resetsAt: string | null, lease: Lease) => {
-      // Pause first, then requeue: this handler runs to completion before the next tick, so
-      // the requeued job cannot be leased to the pool that just hit its limit.
+    .onCast("rateLimited", async (pool: string, resetsAt: string | null, lease: Lease) => {
+      // The store pauses the pool and requeues the job in one transaction, and leaseNext honours
+      // the stored pause, so the job cannot be leased again to the pool that just hit its limit.
       const next = recordRateLimit({ state: quotas.get(pool) ?? EMPTY_QUOTA, resetsAt, now: rt.now() });
       quotas.set(pool, next);
-      rt.store.setPoolPause({ pool, until: next.pausedUntil });
       try {
-        rt.store.requeue({ lease, refundAttempt: true });
+        await rt.leases.pauseAndRequeue({ lease, pool, until: next.pausedUntil });
         rt.store.appendEvent({ jobId: lease.jobId, type: "requeued", data: { reason: "rate-limit", resetsAt } });
       } catch (err) {
         // Lost the lease (e.g. it expired and was reclaimed): the job is already back in the queue.

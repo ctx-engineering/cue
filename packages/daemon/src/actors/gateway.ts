@@ -89,7 +89,7 @@ export const Gateway = createActor((_ctx, self, rt: Runtime, scheduler: ActorRef
     return rec;
   }
 
-  function submit(caller: Caller, input: unknown): SubmitReply {
+  async function submit(caller: Caller, input: unknown): Promise<SubmitReply> {
     const spec = parse(JobSpecSchema, input, "job spec");
     const limits = rt.config.limits;
     const client = caller.kind === "client" ? caller.config : null;
@@ -110,7 +110,7 @@ export const Gateway = createActor((_ctx, self, rt: Runtime, scheduler: ActorRef
       );
     }
     const id = newJobId();
-    rt.store.insertJob({ id, spec: normalised, candidates: decision.candidates, client: clientName(caller) });
+    await rt.leases.insertJob({ id, spec: normalised, candidates: decision.candidates, client: clientName(caller) });
     rt.store.appendEvent({
       jobId: id,
       type: "submitted",
@@ -138,10 +138,10 @@ export const Gateway = createActor((_ctx, self, rt: Runtime, scheduler: ActorRef
     });
   }
 
-  function cancel(caller: Caller, input: unknown): CancelReply {
+  async function cancel(caller: Caller, input: unknown): Promise<CancelReply> {
     const jobId = parse(JobIdSchema, input, "job id");
     const before = visibleJob(caller, jobId);
-    const after = rt.store.requestCancel(jobId) ?? before;
+    const after = (await rt.leases.requestCancel(jobId)) ?? before;
     const accepted = !isTerminal(before.status);
     if (accepted) rt.store.appendEvent({ jobId, type: "cancel-requested", data: { client: clientName(caller) } });
     return { id: jobId, accepted, status: after.status };

@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { createSystem, type System } from "libeam";
 import type { CueConfig } from "@cue/core";
 import type { HarnessAdapter } from "@cue/harness";
-import { openSqliteStore } from "@cue/store";
+import { localLeaseStore, openSqliteStore } from "@cue/store";
 import { Gateway } from "./actors/gateway.js";
 import { Scheduler } from "./actors/scheduler.js";
 import { createScriptHookRunner, type HookRunner } from "./hooks.js";
@@ -53,11 +53,13 @@ export interface Cued {
 export async function startCued(options: CuedOptions): Promise<Cued> {
   const { config } = options;
   ensureDir(config.dataDir);
-  const store = openSqliteStore(join(config.dataDir, "cue.db"));
+  const now = () => Date.now();
+  const store = openSqliteStore(join(config.dataDir, "cue.db"), { origin: config.node.id, now });
   const hooks = options.hooks ?? createScriptHookRunner();
   const rt: Runtime = {
     config,
     store,
+    leases: localLeaseStore(store),
     adapters: new Map(options.adapters.map((a) => [a.id, a])),
     processes: options.processes ?? createProcessController(config.isolation),
     hooks,
@@ -66,7 +68,7 @@ export async function startCued(options: CuedOptions): Promise<Cued> {
     pools: poolMap(config),
     baseEnv: options.baseEnv ?? process.env,
     killGraceMs: options.killGraceMs ?? 10_000,
-    now: () => Date.now(),
+    now,
   };
   for (const pool of config.pools) {
     const adapter = rt.adapters.get(pool.harness);

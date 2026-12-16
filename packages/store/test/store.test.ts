@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { JobSpecSchema, parseJobId, type JobId, type JobResult, type JobSpecInput } from "@cue/core";
-import { isEligible, openSqliteStore, SQLITE_SCHEMA, StaleLeaseError, type Store } from "@cue/store";
+import { isEligible, openSqliteStore, StaleLeaseError, type HistoryRow, type Store } from "@cue/store";
 
 let seq = 0;
 const id = (): JobId => parseJobId(`job-20261120-${(++seq).toString(16).padStart(6, "0")}`);
@@ -27,8 +27,66 @@ function result(jobId: JobId, status: JobResult["status"] = "succeeded"): JobRes
   };
 }
 
+/** The v4 schema, frozen: no `jobs.node` and no history. */
+const V4_SCHEMA = `
+
+CREATE TABLE IF NOT EXISTS jobs (
+  id TEXT PRIMARY KEY,
+  spec TEXT NOT NULL,
+  status TEXT NOT NULL,
+  phase TEXT,
+  candidates TEXT NOT NULL,
+  pool TEXT,
+  priority INTEGER NOT NULL,
+  attempt INTEGER NOT NULL DEFAULT 0,
+  fence INTEGER NOT NULL DEFAULT 0,
+  lease_owner TEXT,
+  lease_expires INTEGER,
+  cancel_requested INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT,
+  result TEXT,
+  runtime TEXT,
+  client TEXT
+);
+CREATE INDEX IF NOT EXISTS jobs_queue ON jobs (status, priority, created_at);
+CREATE INDEX IF NOT EXISTS jobs_lease ON jobs (lease_expires) WHERE lease_owner IS NOT NULL;
+CREATE TABLE IF NOT EXISTS events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  job_id TEXT NOT NULL REFERENCES jobs(id),
+  at TEXT NOT NULL,
+  type TEXT NOT NULL,
+  data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS events_job ON events (job_id, seq);
+
+CREATE TABLE IF NOT EXISTS pool_state (
+  pool TEXT PRIMARY KEY,
+  paused_until INTEGER
+);
+CREATE INDEX IF NOT EXISTS jobs_finished ON jobs (pool, finished_at) WHERE finished_at IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS nonces (
+  client TEXT NOT NULL,
+  nonce TEXT NOT NULL,
+  expires INTEGER NOT NULL,
+  PRIMARY KEY (client, nonce)
+);
+CREATE INDEX IF NOT EXISTS nonces_expires ON nonces (expires);
+CREATE TABLE IF NOT EXISTS audit (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  at TEXT NOT NULL,
+  client TEXT,
+  method TEXT NOT NULL,
+  ok INTEGER NOT NULL,
+  reason TEXT,
+  job_id TEXT
+);
+CREATE INDEX IF NOT EXISTS jobs_client ON jobs (client, status);`;
+
 /** The v3 schema: no `client` column and no nonce/audit tables. */
-const V3_SCHEMA = SQLITE_SCHEMA.slice(0, SQLITE_SCHEMA.indexOf("CREATE TABLE IF NOT EXISTS nonces")).replace(",\n  client TEXT", "");
+const V3_SCHEMA = V4_SCHEMA.slice(0, V4_SCHEMA.indexOf("CREATE TABLE IF NOT EXISTS nonces")).replace(",\n  client TEXT", "");
 
 const T0 = 1_000_000;
 const lease = (s: Store, pool = "claude:a", owner = "node-1", now = T0) => s.leaseNext({ pool, owner, ttlMs: 1000, now });
@@ -209,16 +267,47 @@ function storeContract(name: string, open: () => Store) {
       expect(q("claude:b", ["claude:b"])?.jobId).toBe(j);
     });
 
-    it("skips jobs in blocked lanes without blocking others behind them", () => {
+    it("skips jobs in disabled lanes without blocking others behind them", () => {
       const blocked = id();
       const free = id();
       s.insertJob({ id: blocked, spec: spec({ lane: "x", priority: 1 }), candidates: ["claude:a"] });
       s.insertJob({ id: free, spec: spec({ priority: 2 }), candidates: ["claude:a"] });
-      const l = s.leaseNext({ pool: "claude:a", owner: "n", ttlMs: 1000, now: T0, blockedLanes: ["x"] });
+      const l = s.leaseNext({ pool: "claude:a", owner: "n", ttlMs: 1000, now: T0, lanes: { x: { concurrency: 5, enabled: false } } });
       expect(l?.jobId).toBe(free);
       expect(s.activeLaneCounts()).toEqual({});
       expect(lease(s)?.jobId).toBe(blocked);
       expect(s.activeLaneCounts()).toEqual({ x: 1 });
+    });
+
+    it("counts a lane's active jobs inside the lease, up to and not past its cap", () => {
+      const ids = [id(), id(), id()];
+      for (const j of ids) s.insertJob({ id: j, spec: spec({ lane: "x" }), candidates: ["claude:a", "claude:b"] });
+      const lanes = { x: { concurrency: 2, enabled: true } };
+      const q = (pool: string) => s.leaseNext({ pool, owner: "n", ttlMs: 1000, now: T0, lanes });
+      expect(q("claude:a")?.jobId).toBe(ids[0]);
+      expect(q("claude:b")?.jobId).toBe(ids[1]);
+      expect(q("claude:a")).toBeNull();
+      expect(s.activeLaneCounts()).toEqual({ x: 2 });
+    });
+
+    it("leases nothing for a pool while its recorded pause lasts", () => {
+      const j = id();
+      s.insertJob({ id: j, spec: spec(), candidates: ["claude:a"] });
+      s.setPoolPause({ pool: "claude:a", until: T0 + 1000 });
+      expect(s.leaseNext({ pool: "claude:a", owner: "n", ttlMs: 1000, now: T0 })).toBeNull();
+      expect(s.leaseNext({ pool: "claude:a", owner: "n", ttlMs: 1000, now: T0 + 1000 })?.jobId).toBe(j);
+    });
+
+    it("pauses the pool and requeues the job in one step, keeping the pause for a stale lease", () => {
+      const j = id();
+      s.insertJob({ id: j, spec: spec(), candidates: ["claude:a", "claude:b"] });
+      const l = must(lease(s));
+      s.pauseAndRequeue({ lease: l, pool: "claude:a", until: T0 + 60_000 });
+      expect(s.getJob(j)).toMatchObject({ status: "queued", attempt: 0 });
+      expect(s.poolPauses()).toEqual({ "claude:a": T0 + 60_000 });
+      expect(s.leaseNext({ pool: "claude:a", owner: "n", ttlMs: 1000, now: T0 })).toBeNull();
+      expect(() => s.pauseAndRequeue({ lease: l, pool: "claude:b", until: T0 + 5 })).toThrow(StaleLeaseError);
+      expect(s.poolPauses()).toEqual({ "claude:a": T0 + 60_000, "claude:b": T0 + 5 });
     });
 
     it("sums spend per pool inside a window", () => {
@@ -368,6 +457,43 @@ describe("sqlite file store", () => {
     st.close();
   });
 
+  it("migrates a v4 database by adding jobs.node and backfilling the history", async () => {
+    const path = join(dir, "v4.db");
+    const { DatabaseSync } = await import("node:sqlite");
+    const raw = new DatabaseSync(path);
+    raw.exec(V4_SCHEMA);
+    raw.exec("PRAGMA user_version = 4");
+    const ins = raw.prepare(
+      `INSERT INTO jobs (id, spec, status, candidates, priority, created_at, client, lease_owner, fence, attempt) VALUES (?, ?, ?, '["claude:a"]', 5, ?, 'bot', ?, ?, ?)`,
+    );
+    const [done, running] = [id(), id()];
+    ins.run(done, JSON.stringify(spec()), "succeeded", "2026-12-01T00:00:00.000Z", null, 1, 1);
+    ins.run(running, JSON.stringify(spec()), "running", "2026-12-01T00:00:01.000Z", "mac", 1, 1);
+    raw.prepare(`INSERT INTO events (job_id, at, type, data) VALUES (?, '2026-12-01T00:00:02.000Z', 'submitted', '{}')`).run(done);
+    raw.exec(`INSERT INTO pool_state (pool, paused_until) VALUES ('claude:a', 99)`);
+    raw.exec(`INSERT INTO audit (at, client, method, ok, reason, job_id) VALUES ('2026-12-01T00:00:03.000Z', 'bot', 'submit', 1, NULL, NULL)`);
+    raw.close();
+
+    const st = openSqliteStore(path, { origin: "n1" });
+    expect(st.getJob(running)?.node).toBe("mac");
+    expect(st.getJob(done)?.node).toBe("n1");
+    expect(st.readHistory({}).map((r) => [r.origin, r.seq, r.kind, r.jobId])).toEqual([
+      ["n1", 1, "job", done],
+      ["n1", 2, "job", running],
+      ["n1", 3, "pause", null],
+      ["n1", 4, "event", done],
+      ["n1", 5, "audit", null],
+    ]);
+    // A fresh store rebuilt from the backfilled history matches the migrated one.
+    const copy = openSqliteStore(":memory:", { origin: "other" });
+    copy.applyHistory(st.readHistory({}));
+    expect(copy.listJobs({})).toEqual(st.listJobs({}));
+    expect(copy.readEvents({ jobId: done })).toEqual(st.readEvents({ jobId: done }));
+    expect(copy.poolPauses()).toEqual({ "claude:a": 99 });
+    copy.close();
+    st.close();
+  });
+
   it("refuses a database from a newer schema", async () => {
     const path = join(dir, "future.db");
     openSqliteStore(path).close();
@@ -376,5 +502,88 @@ describe("sqlite file store", () => {
     raw.exec("PRAGMA user_version = 99");
     raw.close();
     expect(() => openSqliteStore(path)).toThrow(/newer/);
+  });
+});
+
+describe("history", () => {
+  const clock = { t: T0 };
+  const open = (origin: string) => openSqliteStore(":memory:", { origin, now: () => clock.t });
+
+  /** Runs one of each change through `s` so its history covers every kind of row. */
+  function exercise(s: Store): JobId[] {
+    const ids = [id(), id(), id(), id(), id()];
+    for (const j of ids) {
+      s.insertJob({ id: j, spec: spec({ lane: "x" }), candidates: ["claude:a", "claude:b"], client: "bot" });
+      s.appendEvent({ jobId: j, type: "submitted", data: { j } });
+      clock.t += 10;
+    }
+    s.appendAudit({ client: "bot", method: "submit", ok: true, reason: null, jobId: ids[0] ?? null });
+    const lanes = { x: { concurrency: 4, enabled: true } };
+    const take = (pool: string) => must(s.leaseNext({ pool, owner: "mac", ttlMs: 1000, now: clock.t, lanes }));
+    const a = take("claude:a");
+    s.setPhase({ lease: a, phase: "prepare" });
+    s.setPhase({ lease: a, phase: "run" });
+    s.renewLease({ lease: a, ttlMs: 5000, now: clock.t });
+    s.setRuntime({ lease: a, runtime: { pid: 1 } });
+    s.finish({ lease: a, result: result(a.jobId) });
+    const b = take("claude:a");
+    s.pauseAndRequeue({ lease: b, pool: "claude:a", until: clock.t + 60_000 });
+    const c = take("claude:b");
+    s.requeue({ lease: c });
+    s.requestCancel(must(ids[4]));
+    const d = take("claude:b");
+    s.requestCancel(d.jobId);
+    const e = take("claude:b");
+    s.reclaimExpired(clock.t + 10_000);
+    s.setPoolPause({ pool: "claude:a", until: null });
+    expect(s.getJob(e.jobId)?.status).toBe("queued");
+    return ids;
+  }
+
+  it("rebuilds the same jobs, events, audit and pauses from another store's history", () => {
+    const src = open("hub");
+    const ids = exercise(src);
+    const dst = open("replica");
+    expect(dst.applyHistory(src.readHistory({ limit: 10_000 }))).toBe(src.readHistory({ limit: 10_000 }).length);
+    expect(dst.listJobs({ limit: 100 })).toEqual(src.listJobs({ limit: 100 }));
+    for (const j of ids) expect(dst.readEvents({ jobId: j })).toEqual(src.readEvents({ jobId: j }));
+    expect(dst.readAudit({})).toEqual(src.readAudit({}));
+    expect(dst.poolPauses()).toEqual(src.poolPauses());
+    expect(dst.activeLaneCounts()).toEqual(src.activeLaneCounts());
+    expect(dst.historyVector()).toEqual({ hub: src.historyVector()["hub"] });
+  });
+
+  it("keeps lease renewals and holder runtime out of the history", () => {
+    const s = open("n");
+    const j = id();
+    s.insertJob({ id: j, spec: spec(), candidates: ["claude:a"] });
+    const l = must(lease(s));
+    const before = s.historyVector()["n"];
+    s.renewLease({ lease: l, ttlMs: 5000, now: T0 });
+    s.setRuntime({ lease: l, runtime: { pid: 1 } });
+    expect(s.historyVector()["n"]).toBe(before);
+  });
+
+  it("applies rows idempotently and numbers each origin's rows from 1 without gaps", () => {
+    const src = open("hub");
+    exercise(src);
+    const rows: readonly HistoryRow[] = src.readHistory({ origin: "hub", limit: 10_000 });
+    expect(rows.map((r) => r.seq)).toEqual(rows.map((_r, i) => i + 1));
+    const dst = open("replica");
+    const half = Math.floor(rows.length / 2);
+    expect(dst.applyHistory(rows.slice(0, half))).toBe(half);
+    expect(dst.applyHistory(rows)).toBe(rows.length - half);
+    expect(dst.applyHistory(rows)).toBe(0);
+    expect(dst.listJobs({ limit: 100 })).toEqual(src.listJobs({ limit: 100 }));
+    expect(dst.readHistory({ origin: "hub", afterSeq: half, limit: 10_000 })).toEqual(rows.slice(half));
+  });
+
+  it("records where a job ran and keeps it after the job finishes", () => {
+    const s = open("n");
+    const j = id();
+    s.insertJob({ id: j, spec: spec(), candidates: ["claude:a"] });
+    const l = must(s.leaseNext({ pool: "claude:a", owner: "mac", ttlMs: 1000, now: T0 }));
+    s.finish({ lease: l, result: result(j) });
+    expect(s.getJob(j)?.node).toBe("mac");
   });
 });

@@ -1,5 +1,5 @@
 import type { JobResult, NotifierConfig } from "@cue/core";
-import type { Store } from "@cue/store";
+import type { HistoryStore } from "@cue/store";
 import type { HookRunner } from "./hooks.js";
 
 /** Whether a notifier subscribed to this outcome. */
@@ -16,7 +16,7 @@ export interface NotifyPayload {
 export interface NotifierDeps {
   readonly notifiers: readonly NotifierConfig[];
   readonly hooks: HookRunner;
-  readonly store: Store;
+  readonly store: HistoryStore;
   readonly fetch?: typeof fetch;
   /** Delay before the single webhook retry. Default 1000 ms. */
   readonly retryDelayMs?: number;
