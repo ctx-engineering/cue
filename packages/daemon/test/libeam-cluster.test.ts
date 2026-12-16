@@ -87,7 +87,9 @@ describe("libeam across two nodes (M5 phase 0)", () => {
   });
 
   async function start(): Promise<{ a: System; probe: ActorRef; port: number }> {
-    const port = 30000 + 3 * Math.floor(Math.random() * 5000);
+    // Each node binds port, port+1 (pub) and port+2 (gossip); the peer takes the next three. Stay
+    // below Linux's ephemeral range (32768+), where outgoing connections can already hold a port.
+    const port = 20000 + 6 * Math.floor(Math.random() * 2000);
     a = await createSystem({
       type: "distributed",
       nodeId: "hub",
@@ -159,15 +161,20 @@ describe("libeam across two nodes (M5 phase 0)", () => {
   it("delivers down for a watched remote actor when its node crashes", async () => {
     const { probe, a } = await start();
     await probe.call({ method: "watchPeer", args: [] }, 5000);
+    // ctx.watch sends watch:add without waiting for the answer. Kill only once it is established:
+    // a kill while it is in flight produces down from the failed setup, not from failure detection.
+    await new Promise((r) => setTimeout(r, 1000));
     const killedAt = Date.now();
     b?.kill("SIGKILL");
     await waitFor(() => (downs.length > 0 ? true : undefined), 15_000, "down after crash");
     const elapsed = Date.now() - killedAt;
-    expect(downs[0]).toMatch(/^peer:/);
+    expect(downs).toEqual(['peer:{"type":"killed"}']);
     expect(a.cluster.getMembers()).not.toContain("peer");
-    // Detection comes from libeam's heartbeat (1 s interval, 3 misses, 5 s request timeout), not gossip
-    // failureTimeoutMs: about 5 s here, and not configurable through createSystem in libeam 0.3.0.
-    expect(elapsed).toBeGreaterThan(3000);
-    expect(elapsed).toBeLessThan(10_000);
-  }, 30_000);
+    // Whichever detector fires first reaches handleNodeFailure (libeam >= 0.5.1): gossip here
+    // (failureTimeoutMs 1500 + cleanupIntervalMs 500), else the heartbeat (about 5 s).
+    expect(elapsed).toBeLessThan(7000);
+    // Both detectors fire; the watcher still gets a single down.
+    await new Promise((r) => setTimeout(r, 6000));
+    expect(downs).toHaveLength(1);
+  }, 40_000);
 });
