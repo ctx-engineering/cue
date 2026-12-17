@@ -46,6 +46,7 @@ export interface Daemon {
 export async function startDaemon(prefix: string, extraYaml: (dir: string) => readonly string[] = () => []): Promise<Daemon> {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   const port = 30000 + 3 * Math.floor(Math.random() * 3000);
+  const extra = extraYaml(dir);
   writeFileSync(
     join(dir, "cue.yaml"),
     [
@@ -54,11 +55,13 @@ export async function startDaemon(prefix: string, extraYaml: (dir: string) => re
       "limits: { tickMs: 50 }",
       "pools:",
       `  - { harness: claude, account: a, bin: [${JSON.stringify(process.execPath)}, ${JSON.stringify(FAKE)}] }`,
-      ...extraYaml(dir),
+      ...extra,
+      // Never the real ~/.cue/agent.sock: each daemon gets its own.
+      ...(extra.some((l) => l.startsWith("messaging:")) ? [] : [`messaging: { socket: ${join(dir, "agent.sock")} }`]),
       "",
     ].join("\n"),
   );
-  const env: NodeJS.ProcessEnv = { ...process.env, CUE_COOKIE: COOKIE, CUE_SEEDS: `127.0.0.1:${port + 2}`, CUE_REQUESTER: "cli-tester" };
+  const env: NodeJS.ProcessEnv = { ...process.env, CUE_COOKIE: COOKIE, CUE_SEEDS: `127.0.0.1:${port + 2}`, CUE_REQUESTER: "cli-tester", CUE_AGENT_SOCKET: join(dir, "agent.sock") };
   let log = "";
   const daemon: ChildProcess = spawn(process.execPath, [CUED, join(dir, "cue.yaml")], { env, stdio: ["ignore", "ignore", "pipe"] });
   daemon.stderr?.on("data", (d: Buffer) => {

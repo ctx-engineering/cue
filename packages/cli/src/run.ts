@@ -1,6 +1,7 @@
 import type { AuditRecord, JobRecordView, SchedulerStats, WaitReason } from "@cue/daemon";
 import type { GatewayClient } from "@cue/daemon/protocol";
 import type { Command } from "./commands.js";
+import type { MessagingCommand } from "./messaging.js";
 
 export interface Io {
   out(text: string): void;
@@ -102,7 +103,7 @@ function auditTable(records: readonly AuditRecord[]): string {
 }
 
 /** Commands that talk to the daemon (everything except `help`, `version` and `keygen`). */
-export type RemoteCommand = Exclude<Command, { kind: "help" } | { kind: "version" } | { kind: "keygen" }>;
+export type RemoteCommand = Exclude<Command, { kind: "help" } | { kind: "version" } | { kind: "keygen" } | { kind: "setup" } | MessagingCommand>;
 
 /** Executes one parsed command against the gateway. Returns the process exit code. */
 export async function runCommand(command: RemoteCommand, gateway: GatewayClient, io: Io): Promise<number> {

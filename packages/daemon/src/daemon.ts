@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { createSystem, type System } from "libeam";
-import { hubNode, type CueConfig } from "@cue/core";
+import { hubNode, messagingClient, type CueConfig } from "@cue/core";
 import type { HarnessAdapter } from "@cue/harness";
 import { localLeaseStore, openSqliteStore, type LeaseStore, type Store } from "@cue/store";
 import { CUED_ROLE, FilesServer, HistoryServer, IdentityConflictError, LEASES_NAME, nodeActor, Replicator, systemPeers } from "./actors/cluster.js";
@@ -12,6 +12,9 @@ import { createScriptHookRunner, type HookRunner } from "./hooks.js";
 import { createProcessController, type ProcessController } from "./process.js";
 import { GATEWAY_NAME, gatewayClient, type GatewayClient, type Signer } from "./protocol.js";
 import { createNotifier } from "./notify.js";
+import { MessagingService } from "./messaging/service.js";
+import { startAgentSocket, type AgentSocket, type SinkFactory } from "./messaging/socket.js";
+import { claudeSinkFactory } from "./messaging/claude.js";
 import { ensureDir, errorMessage, poolMap, type Runtime } from "./runtime.js";
 
 /**
@@ -49,6 +52,15 @@ export interface CuedOptions {
   readonly killGraceMs?: number;
   /** Wraps this node's lease store (tests: simulate an unreachable hub). */
   readonly wrapLeases?: (leases: LeaseStore) => LeaseStore;
+  /** Builds the sinks of registering sessions (default: Claude Code's inbox socket). */
+  readonly agentSinks?: SinkFactory;
+  /**
+   * The local agent socket path. Default: none, so embedding and tests never
+   * touch the home folder; the `cued` binary passes `agentSocketPath(config)`.
+   */
+  readonly agentSocket?: string;
+  /** Interval of the messaging delivery tick. Default 1000 ms. */
+  readonly messagingTickMs?: number;
 }
 
 export interface Cued {
@@ -133,6 +145,7 @@ export async function startCued(options: CuedOptions): Promise<Cued> {
     ? localLeaseStore(store)
     : remoteLeaseStore({ store, hub, authority: () => peers.lookup(LEASES_NAME), timeoutMs: config.cluster?.leaseTimeoutMs ?? 5000 });
   const leases = options.wrapLeases ? options.wrapLeases(direct) : direct;
+  const messaging = messagingClient(config) === null ? null : new MessagingService({ store, config, node: config.node.id, now });
   const rt: Runtime = {
     config,
     store,
@@ -148,6 +161,7 @@ export async function startCued(options: CuedOptions): Promise<Cued> {
     baseEnv: options.baseEnv ?? process.env,
     killGraceMs: options.killGraceMs ?? 10_000,
     now,
+    messaging,
   };
 
   let verified = config.cluster === undefined;
@@ -159,9 +173,14 @@ export async function startCued(options: CuedOptions): Promise<Cued> {
   const fatal = new Promise<Error>((resolve) => {
     reportFatal = resolve;
   });
+  let agentSocket: AgentSocket | null = null;
+  let messagingTick: NodeJS.Timeout | null = null;
   const shutdown = async (): Promise<void> => {
     if (closed) return;
     closed = true;
+    if (messagingTick !== null) clearInterval(messagingTick);
+    await agentSocket?.close();
+    messaging?.close();
     await system.shutdown();
     store.close();
     unlock();
@@ -206,6 +225,20 @@ export async function startCued(options: CuedOptions): Promise<Cued> {
   if (typeof late === "string") {
     await shutdown();
     throw new IdentityConflictError(late);
+  }
+
+  if (messaging !== null) {
+    messagingTick = setInterval(() => messaging.tick(), options.messagingTickMs ?? 1000);
+    messagingTick.unref();
+    const path = options.agentSocket;
+    if (path !== undefined) {
+      try {
+        agentSocket = await startAgentSocket({ path, config, store, messaging, sinks: options.agentSinks ?? claudeSinkFactory(config) });
+      } catch (err) {
+        await shutdown();
+        throw err;
+      }
+    }
   }
 
   return {

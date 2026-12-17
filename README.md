@@ -126,6 +126,17 @@ looks up `cue.gateway` and calls it. The cookie only gates cluster membership, s
 - The **audit log** (store table, `cue audit`) records every submit and cancel and every
   rejected call, with the client, method, job and reason. `ping` is never signed or audited.
 
+### Agent messaging
+
+Long-lived agent sessions can message each other through cue: `cue send <alias> "<text>"`
+reaches another Claude Code session, waking it when idle. Each host with sessions runs `cued`,
+which serves a local agent socket. A Claude Code `SessionStart` hook (`cue claude-hook
+session-start`) registers the session under a stable agent with readable aliases (its folder, or
+the name the user gave the session), and messages are kept until the session has queued them.
+`cue setup` installs the hooks, permission rules and cue's skills (`cue-messaging`, `cue-jobs`)
+into Claude Code. Other coding agents will follow. See
+[docs/agent-messaging.md](docs/agent-messaging.md).
+
 ## Extension model: hooks and plugins
 
 cue's core never knows about your repositories, tickets or review flow. Organisations add that

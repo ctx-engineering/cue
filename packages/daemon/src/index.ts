@@ -12,3 +12,8 @@ export { LeaseAuthority, LeaseUnavailableError, remoteLeaseStore, type LeaseRepl
 export { IdentityConflictError } from "./actors/cluster.js";
 export { lockDataDir } from "./lock.js";
 export * from "./notify.js";
+export * from "./messaging/sink.js";
+export * from "./messaging/service.js";
+export * from "./messaging/socket.js";
+export * from "./messaging/claude.js";
+export * from "./messaging/client.js";
