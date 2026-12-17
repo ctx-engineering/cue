@@ -189,6 +189,27 @@ function storeContract(name: string, open: () => Store) {
       expect(s.getJob(j)).toMatchObject({ status: "queued", attempt: 1 });
     });
 
+    it("accepts a retried finish, requeue or insert whose first reply was lost", () => {
+      const j = id();
+      const first = s.insertJob({ id: j, spec: spec({ labels: ["x"] }), candidates: ["claude:a"] });
+      expect(s.insertJob({ id: j, spec: spec({ labels: ["x"] }), candidates: ["claude:a"] })).toEqual(first);
+      expect(() => s.insertJob({ id: j, spec: spec({ labels: ["y"] }), candidates: ["claude:a"] })).toThrow(/different spec/);
+
+      const l1 = must(lease(s));
+      s.requeue({ lease: l1 });
+      s.requeue({ lease: l1 });
+      expect(s.getJob(j)).toMatchObject({ status: "queued", attempt: 1 });
+
+      const l2 = must(lease(s));
+      s.finish({ lease: l2, result: result(j) });
+      const done = s.getJob(j);
+      s.finish({ lease: l2, result: result(j) });
+      expect(s.getJob(j)).toEqual(done);
+      // Only the holder's own retry passes: an older fence is still stale.
+      expect(() => s.finish({ lease: l1, result: result(j) })).toThrow(StaleLeaseError);
+      expect(() => s.requeue({ lease: l2 })).toThrow(StaleLeaseError);
+    });
+
     it("cancels queued jobs at once and flags running ones", () => {
       const queued = id();
       const running = id();
@@ -306,6 +327,9 @@ function storeContract(name: string, open: () => Store) {
       expect(s.getJob(j)).toMatchObject({ status: "queued", attempt: 0 });
       expect(s.poolPauses()).toEqual({ "claude:a": T0 + 60_000 });
       expect(s.leaseNext({ pool: "claude:a", owner: "n", ttlMs: 1000, now: T0 })).toBeNull();
+      // A retry of the same call finds the job already requeued; once it is leased again, the old lease is stale.
+      s.pauseAndRequeue({ lease: l, pool: "claude:a", until: T0 + 60_000 });
+      must(s.leaseNext({ pool: "claude:b", owner: "n", ttlMs: 1000, now: T0 }));
       expect(() => s.pauseAndRequeue({ lease: l, pool: "claude:b", until: T0 + 5 })).toThrow(StaleLeaseError);
       expect(s.poolPauses()).toEqual({ "claude:a": T0 + 60_000, "claude:b": T0 + 5 });
     });

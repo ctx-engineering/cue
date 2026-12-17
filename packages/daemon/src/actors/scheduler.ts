@@ -2,9 +2,12 @@ import { createActor, type ActorRef } from "libeam";
 import { budgetWindowStart, EMPTY_QUOTA, overBudget, recordRateLimit, recordStart, startBlocker, type QuotaState } from "@cue/router";
 import { poolKey, poolNode, type JobId } from "@cue/core";
 import type { JobRecord, Lease } from "@cue/store";
-import { errorMessage, type Runtime } from "../runtime.js";
+import { z } from "zod";
+import { errorMessage, jobPaths, type Runtime } from "../runtime.js";
 import { JobActor } from "./job.js";
 import { LeaseUnavailableError } from "./leases.js";
+
+const HandleSchema = z.object({ handle: z.object({ pgid: z.number(), unit: z.string().nullable() }) });
 
 interface Running {
   readonly pool: string;
@@ -60,7 +63,7 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
   const count = (pool: string) => [...running.values()].filter((r) => r.pool === pool).length;
 
   /** Starts a JobActor for `lease`. Returns false, after handing the job back, when that isn't possible. */
-  async function spawnJob(lease: Lease, pool: string): Promise<boolean> {
+  async function spawnJob(lease: Lease, pool: string, requestedAt: number): Promise<boolean> {
     const cfg = rt.pools.get(pool);
     if (!cfg) {
       rt.store.appendEvent({ jobId: lease.jobId, type: "error", data: { message: `unknown pool ${pool}` } });
@@ -69,7 +72,7 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
     }
     let ref: ActorRef;
     try {
-      ref = ctx.spawn(JobActor, { args: [rt, lease, cfg, ctx.self] });
+      ref = ctx.spawn(JobActor, { args: [rt, lease, cfg, ctx.self, requestedAt] });
     } catch (err) {
       // Typically the system is shutting down: hand the job back rather than let its lease expire.
       rt.store.appendEvent({ jobId: lease.jobId, type: "error", data: { message: `spawn failed: ${errorMessage(err)}` } });
@@ -82,6 +85,26 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
   }
 
   let adoptPending = false;
+  const bootedAt = rt.now();
+
+  /**
+   * Stops harnesses this node started for jobs it no longer holds: the job was
+   * reclaimed while this daemon was down, or its adoption was refused.
+   */
+  function sweepOrphans(): void {
+    for (const { jobId, runtime } of rt.store.unexitedRuntimes()) {
+      if (running.has(jobId)) continue;
+      const handle = HandleSchema.safeParse(runtime);
+      if (!handle.success) continue;
+      const { pgid, unit } = handle.data.handle;
+      if (rt.processes.status({ pgid, unit }, jobPaths(rt.config.dataDir, jobId).exitCode).kind === "running") {
+        rt.processes.kill({ pgid, unit }, "SIGKILL");
+        rt.store.appendEvent({ jobId, type: "orphan-killed", data: { pgid, unit, node: rt.owner } });
+      }
+      // Either way the process is gone now: never signal that pgid again.
+      rt.store.forgetHandle(jobId);
+    }
+  }
 
   /** Re-attaches to jobs this node held before a restart. */
   async function adopt(): Promise<void> {
@@ -90,9 +113,10 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
     for (const held of rt.store.activeLeases(rt.owner)) {
       if (running.has(held.jobId)) continue;
       try {
-        const lease = await rt.leases.renewLease({ lease: held, ttlMs, now: rt.now() });
+        const requestedAt = rt.now();
+        const lease = await rt.leases.renewLease({ lease: held, ttlMs, now: requestedAt });
         rt.store.appendEvent({ jobId: lease.jobId, type: "adopted", data: { owner: rt.owner } });
-        await spawnJob(lease, held.pool);
+        await spawnJob(lease, held.pool, requestedAt);
       } catch (err) {
         if (err instanceof LeaseUnavailableError) {
           // The hub isn't reachable yet (typically right after this node started): try again on a later tick.
@@ -102,6 +126,8 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
         rt.store.appendEvent({ jobId: held.jobId, type: "error", data: { message: `adopt failed: ${errorMessage(err)}` } });
       }
     }
+    // Every job this node still holds is adopted by now; any other harness of ours is an orphan.
+    sweepOrphans();
   }
 
   function spentUsd(key: string, now: number): number | null {
@@ -145,8 +171,10 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
   function remoteAvailable(now: number): string[] {
     const active = rt.store.activePoolCounts();
     const pauses = rt.store.poolPauses();
+    // A node that is down can't take the job, however free its replicated state looks.
+    const live = new Set(rt.peers.others());
     return rt.config.pools
-      .filter((p) => poolNode(rt.config, p) !== rt.owner)
+      .filter((p) => poolNode(rt.config, p) !== rt.owner && live.has(poolNode(rt.config, p)))
       .filter((p) => {
         const key = poolKey(p);
         if (!p.enabled || (active[key] ?? 0) >= p.concurrency) return false;
@@ -168,8 +196,10 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
   async function schedulePass(): Promise<void> {
     if (adoptPending) await adopt();
     const now = rt.now();
-    // Only the lease authority reclaims, so expiry is judged by one clock.
-    if (rt.hub === rt.owner) {
+    // Only the lease authority reclaims, so expiry is judged by one clock. A hub that just
+    // started holds expiry times from before its outage: it waits one TTL first, so runners
+    // whose jobs are still alive get their retried renewals in.
+    if (rt.hub === rt.owner && (rt.config.cluster === undefined || now - bootedAt >= rt.config.limits.leaseTtlSec * 1000)) {
       for (const lease of await rt.leases.reclaimExpired(now)) {
         running.delete(lease.jobId);
         rt.store.appendEvent({ jobId: lease.jobId, type: "lease-expired", data: { owner: lease.owner, fence: lease.fence } });
@@ -187,6 +217,7 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
       progress = false;
       for (const key of rt.pools.keys()) {
         if (!available(key)) continue;
+        const requestedAt = rt.now();
         const lease = await rt.leases.leaseNext({
           pool: key,
           owner: rt.owner,
@@ -200,7 +231,7 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
         quotas.set(key, recordStart({ state: quotas.get(key) ?? EMPTY_QUOTA, rule: pool?.rate, now }));
         rt.store.appendEvent({ jobId: lease.jobId, type: "leased", data: { pool: key, fence: lease.fence } });
         // A failed spawn (shutdown) ends this pass instead of leasing the same job again.
-        if (!(await spawnJob(lease, key))) return;
+        if (!(await spawnJob(lease, key, requestedAt))) return;
         progress = true;
       }
     }

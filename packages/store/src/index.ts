@@ -247,6 +247,18 @@ export interface Store {
   setRuntime(input: { lease: Lease; runtime: unknown }): void;
   getRuntime(id: JobId): unknown;
   /**
+   * Jobs whose local runtime names a harness process that wasn't seen to exit:
+   * the ones a restarted node must either adopt or stop. Runtime is never
+   * replicated, so these are always this node's own processes.
+   */
+  unexitedRuntimes(): readonly { readonly jobId: JobId; readonly runtime: unknown }[];
+  /**
+   * Forgets the harness process recorded in a job's local runtime, once it is known
+   * to be gone (or was just killed), so a reused pgid is never signalled later. Local
+   * and unfenced: it records a fact about this node's processes, not job state.
+   */
+  forgetHandle(id: JobId): void;
+  /**
    * Atomically requeues every job whose lease expired before `now`, fencing
    * out the old holders, and returns the leases it revoked. Jobs flagged for
    * cancellation become `cancelled` instead.
@@ -734,6 +746,13 @@ class SqliteStore implements Store {
   }
 
   private insertJobTx(input: { id: JobId; spec: JobSpec; candidates: readonly string[]; client?: string | null }): JobRecord {
+    // A retried insert (its first reply was lost) returns the job it created; a different job under the same id is an error.
+    const existing = this.db.prepare("SELECT spec FROM jobs WHERE id = ?").get(input.id);
+    if (existing !== undefined) {
+      const row = this.job(input.id);
+      if (row && z.object({ spec: z.string() }).parse(existing).spec === JSON.stringify(input.spec)) return toRecord(row);
+      throw new Error(`job ${input.id} already exists with a different spec`);
+    }
     this.run(
       `INSERT INTO jobs (id, spec, status, candidates, priority, created_at, client) VALUES (?, ?, 'queued', ?, ?, ?, ?)`,
       input.id,
@@ -948,6 +967,10 @@ class SqliteStore implements Store {
   finish(input: { lease: Lease; result: JobResult }): void {
     if (!isTerminal(input.result.status)) throw new Error(`finish needs a terminal status, got ${input.result.status}`);
     tx(this.db, () => {
+      // Retried after a lost reply: the job is finished under this same fence, which nothing else
+      // leaves behind (reclaim and requeue bump the fence), so there is nothing more to do.
+      const row = this.job(input.lease.jobId);
+      if (row && row.fence === input.lease.fence && row.lease_owner === null && isTerminal(row.status)) return;
       this.fenced(
         input.lease,
         `status = ?, phase = 'done', finished_at = ?, result = ?, lease_owner = NULL, lease_expires = NULL`,
@@ -961,6 +984,10 @@ class SqliteStore implements Store {
 
   requeue(input: { lease: Lease; refundAttempt?: boolean }): void {
     tx(this.db, () => {
+      // Retried after a lost reply: the job is already back in the queue one fence later.
+      // (A reclaim leaves the same state; either way the job is queued, which is what was asked.)
+      const row = this.job(input.lease.jobId);
+      if (row && row.fence === input.lease.fence + 1 && row.status === "queued") return;
       this.fenced(
         input.lease,
         `status = 'queued', phase = NULL, pool = NULL, fence = fence + 1, lease_owner = NULL, lease_expires = NULL,
@@ -1031,6 +1058,20 @@ class SqliteStore implements Store {
 
   getRuntime(id: JobId): unknown {
     return this.job(id)?.runtime ?? null;
+  }
+
+  forgetHandle(id: JobId): void {
+    this.run(`UPDATE jobs SET runtime = json_set(runtime, '$.handle', NULL) WHERE id = ? AND runtime IS NOT NULL`, id);
+  }
+
+  unexitedRuntimes(): readonly { readonly jobId: JobId; readonly runtime: unknown }[] {
+    return this.db
+      .prepare(`SELECT id, runtime FROM jobs WHERE json_extract(runtime, '$.handle') IS NOT NULL AND json_extract(runtime, '$.exitCode') IS NULL`)
+      .all()
+      .map((raw) => {
+        const row = JobRowSchema.pick({ id: true, runtime: true }).parse(raw);
+        return { jobId: row.id, runtime: row.runtime };
+      });
   }
 
   reclaimExpired(now: number): readonly Lease[] {
