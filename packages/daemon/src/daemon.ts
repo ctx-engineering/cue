@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { createSystem, type System } from "libeam";
 import { hubNode, type CueConfig } from "@cue/core";
 import type { HarnessAdapter } from "@cue/harness";
-import { localLeaseStore, openSqliteStore } from "@cue/store";
+import { localLeaseStore, openSqliteStore, type LeaseStore } from "@cue/store";
 import { CUED_ROLE, FilesServer, HistoryServer, LEASES_NAME, nodeActor, Replicator, systemPeers } from "./actors/cluster.js";
 import { Gateway } from "./actors/gateway.js";
 import { LeaseAuthority, remoteLeaseStore } from "./actors/leases.js";
@@ -46,6 +46,8 @@ export interface CuedOptions {
   readonly hooks?: HookRunner;
   readonly baseEnv?: Readonly<Record<string, string | undefined>>;
   readonly killGraceMs?: number;
+  /** Wraps this node's lease store (tests: simulate an unreachable hub). */
+  readonly wrapLeases?: (leases: LeaseStore) => LeaseStore;
 }
 
 export interface Cued {
@@ -112,9 +114,10 @@ export async function startCued(options: CuedOptions): Promise<Cued> {
   }
 
   const peers = systemPeers(system);
-  const leases = isHub
+  const direct = isHub
     ? localLeaseStore(store)
     : remoteLeaseStore({ store, hub, authority: () => peers.lookup(LEASES_NAME), timeoutMs: config.cluster?.leaseTimeoutMs ?? 5000 });
+  const leases = options.wrapLeases ? options.wrapLeases(direct) : direct;
   const rt: Runtime = {
     config,
     store,

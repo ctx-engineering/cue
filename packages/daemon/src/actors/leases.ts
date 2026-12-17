@@ -56,7 +56,7 @@ const MethodSchema = z.enum(LEASE_METHODS);
  * machines' clocks. Its handler is synchronous and never calls out, so no call
  * cycle can reach it.
  */
-export const LeaseAuthority = createActor((_ctx, self, rt: Runtime, store: Store) => {
+export const LeaseAuthority = createActor((_ctx, self, rt: Pick<Runtime, "config" | "now">, store: Store) => {
   /** Runs one operation on the hub's store; the caller's `now` is ignored. */
   function run(method: LeaseMethod, input: unknown): unknown {
     switch (method) {

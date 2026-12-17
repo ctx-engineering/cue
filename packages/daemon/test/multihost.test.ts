@@ -113,6 +113,22 @@ describe("several daemons sharing one queue (M5 phase 2)", () => {
     expect(stats.unreachable).toBeUndefined();
   }, 60_000);
 
+  it("cancels a job running on one runner through another node's gateway", async () => {
+    const hub = await start("hub", []);
+    const a = await start("runner-a", [hubSeed()]);
+    const b = await start("runner-b", [hubSeed()]);
+    const submit = () => a.gateway.submit({ prompt: "sleep 30; say late", requester: "tester", labels: ["b"] });
+    const { id } = await waitFor(() => submit().catch(() => undefined), 10_000, "hub reachable");
+    await waitFor(async () => ((await b.gateway.status(id))?.status === "running" ? true : undefined), 15_000, "running on runner-b");
+    const reply = await hub.gateway.cancel(id);
+    expect(reply.accepted).toBe(true);
+    // The flag reaches runner-b's JobActor through replication; it kills the harness and finishes.
+    const rec = await settled(a, id);
+    expect(rec.status).toBe("cancelled");
+    expect(rec.node).toBe("runner-b");
+    expect((await b.gateway.events({ id })).map((e) => e.type)).toContain("killing");
+  }, 60_000);
+
   it("leases only on the hub: a runner without it rejects submissions plainly", async () => {
     // runner-a alone: its seed (the hub) never comes up.
     const a = await start("runner-a", [hubSeed()]);

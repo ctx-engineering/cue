@@ -81,8 +81,11 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
     return true;
   }
 
+  let adoptPending = false;
+
   /** Re-attaches to jobs this node held before a restart. */
   async function adopt(): Promise<void> {
+    adoptPending = false;
     const ttlMs = rt.config.limits.leaseTtlSec * 1000;
     for (const held of rt.store.activeLeases(rt.owner)) {
       if (running.has(held.jobId)) continue;
@@ -91,6 +94,11 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
         rt.store.appendEvent({ jobId: lease.jobId, type: "adopted", data: { owner: rt.owner } });
         await spawnJob(lease, held.pool);
       } catch (err) {
+        if (err instanceof LeaseUnavailableError) {
+          // The hub isn't reachable yet (typically right after this node started): try again on a later tick.
+          adoptPending = true;
+          return;
+        }
         rt.store.appendEvent({ jobId: held.jobId, type: "error", data: { message: `adopt failed: ${errorMessage(err)}` } });
       }
     }
@@ -158,6 +166,7 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
   }
 
   async function schedulePass(): Promise<void> {
+    if (adoptPending) await adopt();
     const now = rt.now();
     // Only the lease authority reclaims, so expiry is judged by one clock.
     if (rt.hub === rt.owner) {

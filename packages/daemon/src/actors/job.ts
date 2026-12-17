@@ -106,6 +106,10 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
   let tail: LineTail | null = null;
   let busy = false;
   let stopped = false;
+  /** A step whose lease call couldn't reach the hub; run again by a later tick. */
+  let retry: (() => void | Promise<void>) | null = null;
+  /** Set while lease calls fail as unreachable, so one outage records one event. */
+  let unreachableSince: number | null = null;
 
   const persist = () => rt.store.setRuntime({ lease, runtime: st });
   const event = (type: string, data: unknown = null) => rt.store.appendEvent({ jobId: id, type, data });
@@ -130,9 +134,19 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
       await step();
     } catch (err) {
       if (err instanceof LeaseUnavailableError) {
-        // The hub didn't answer. The harness keeps running; the next tick retries, and if the
-        // lease expires meanwhile the hub reclaims it and this holder's late writes are fenced out.
-        event("lease-unavailable", { message: err.message });
+        // The hub didn't answer. The harness keeps running and a later tick retries the step
+        // (each step's first lease call comes before its side effects). Past a full TTL without
+        // a renewal the hub has reclaimed the job, so stop working on it here.
+        if (step !== tick && retry === null) retry = step;
+        if (unreachableSince === null) {
+          unreachableSince = rt.now();
+          event("lease-unavailable", { message: err.message });
+        }
+        if (rt.now() - renewedAt >= ttlMs) {
+          if (st.handle) rt.processes.kill(st.handle, "SIGKILL");
+          event("lease-lost", { owner: lease.owner, fence: lease.fence, reason: "not renewed within the lease TTL" });
+          stop("lease-lost");
+        }
         return;
       }
       if (err instanceof StaleLeaseError) {
@@ -352,7 +366,8 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
     if (status.kind === "gone" && st.killedFor === null) st = { ...st, error: "harness process disappeared without an exit code" };
     tail = null;
     persist();
-    await post();
+    // A step of its own, so it can be retried if the hub doesn't answer.
+    send("exited");
   }
 
   // --- post ------------------------------------------------------------------
@@ -480,15 +495,34 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
   }
 
   async function tick(): Promise<void> {
-    if (rt.now() - renewedAt >= ttlMs / 2) {
-      lease = await rt.leases.renewLease({ lease, ttlMs, now: rt.now() });
-      renewedAt = rt.now();
+    // A renewal that can't reach the hub doesn't stop this tick from tailing output and
+    // enforcing cancel and timeout; it is reported (through guard) at the end.
+    let unreachable: LeaseUnavailableError | null = null;
+    if (rt.now() - renewedAt >= ttlMs / 2 || unreachableSince !== null) {
+      try {
+        lease = await rt.leases.renewLease({ lease, ttlMs, now: rt.now() });
+        renewedAt = rt.now();
+        unreachableSince = null;
+      } catch (err) {
+        if (!(err instanceof LeaseUnavailableError)) throw err;
+        unreachable = err;
+      }
     }
     if (busy) {
       if (!st.cancelSeen && rt.store.getJob(id)?.cancelRequested) st = { ...st, cancelSeen: true };
-      return;
+    } else if (retry !== null && unreachable === null) {
+      const step = retry;
+      retry = null;
+      try {
+        await step();
+      } catch (err) {
+        if (err instanceof LeaseUnavailableError) retry = step;
+        throw err;
+      }
+    } else {
+      await poll();
     }
-    await poll();
+    if (unreachable !== null) throw unreachable;
   }
 
   self.sendInterval({ method: "tick", args: [] }, rt.config.limits.tickMs);
@@ -498,6 +532,7 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
     .onCast("begin", () => guard(begin))
     .onCast("tick", () => guard(tick))
     .onCast("prepared", (p: Prepared) => guard(() => onPrepared(p)))
+    .onCast("exited", () => guard(post))
     .onCast("posted", (failures: string[]) => guard(() => onPosted(failures)))
     .onCast("completed", (failures: string[]) => guard(() => onCompleted(failures)))
     .onCall("state", () => ({ id, busy, stopped, phase: rt.store.getJob(id)?.phase ?? null }));
