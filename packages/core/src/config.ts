@@ -224,9 +224,12 @@ export function parseConfig(input: unknown): CueConfig {
   const keys = config.pools.map(poolKey);
   const dup = keys.find((k, i) => keys.indexOf(k) !== i);
   if (dup) throw new Error(`duplicate pool ${dup}`);
-  if (config.cluster !== undefined && fenceMargin(config) > (config.limits.leaseTtlSec * 1000) / 2) {
+  // A runner renews at half the TTL and, if it can't, stops its job a fence margin before the
+  // TTL. At least one tick must separate the two, or a late renewal tick would already be past
+  // the fence and a healthy job would stop itself.
+  if (config.cluster !== undefined && fenceMargin(config) > (config.limits.leaseTtlSec * 1000) / 2 - config.limits.tickMs) {
     throw new Error(
-      `cluster.leaseTimeoutMs plus two ticks (${fenceMargin(config)} ms) must be at most half of limits.leaseTtlSec (${config.limits.leaseTtlSec} s), so a runner cut off from the hub stops its job before the lease expires`,
+      `cluster.leaseTimeoutMs plus three ticks (${fenceMargin(config) + config.limits.tickMs} ms) must be at most half of limits.leaseTtlSec (${config.limits.leaseTtlSec} s), so a runner cut off from the hub stops its job before the lease expires`,
     );
   }
   if (config.cluster === undefined) {

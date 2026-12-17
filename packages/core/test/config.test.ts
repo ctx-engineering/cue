@@ -20,7 +20,11 @@ describe("core", () => {
     expect(() => parseConfig({ node: { id: "mac" }, pools: [{ harness: "claude", node: "n1" }] })).toThrow(/runs on node n1, but no cluster/);
     // A runner must be able to stop its job before the hub can expire the lease.
     expect(fenceMargin(single)).toBe(0);
-    expect(() => parseConfig({ node: { id: "mac" }, cluster: { hub: "n1", leaseTimeoutMs: 1000 }, limits: { leaseTtlSec: 2, tickMs: 50 }, pools: [{ harness: "claude" }] })).toThrow(/at most half of limits.leaseTtlSec/);
+    const fit = (leaseTimeoutMs: number) => () => parseConfig({ node: { id: "mac" }, cluster: { hub: "n1", leaseTimeoutMs }, limits: { leaseTtlSec: 2, tickMs: 50 }, pools: [{ harness: "claude" }] });
+    // TTL/2 = 1000 ms: the margin (timeout + 100) plus one more tick must fit.
+    expect(fit(850)).not.toThrow();
+    expect(fit(851)).toThrow(/at most half of limits.leaseTtlSec/);
+    expect(fit(900)).toThrow(/at most half of limits.leaseTtlSec/);
     expect(fenceMargin(parseConfig({ node: { id: "mac" }, cluster: { hub: "n1" }, pools: [{ harness: "claude" }] }))).toBe(6000);
     const cluster = parseConfig({
       node: { id: "mac" },

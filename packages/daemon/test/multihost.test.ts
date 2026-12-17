@@ -153,6 +153,17 @@ describe("several daemons sharing one queue (M5 phase 2)", () => {
     expect((await hub.gateway.events({ id })).map((e) => e.type)).toContain("lease-expired");
   }, 30_000);
 
+  it("a runner job longer than the lease TTL renews through the hub and finishes once", async () => {
+    const hub = await start("hub", []);
+    const a = await start("runner-a", [hubSeed()]);
+    const submit = () => a.gateway.submit({ prompt: "sleep 7; say done", requester: "tester", labels: ["a"] });
+    const { id } = await waitFor(() => submit().catch(() => undefined), 10_000, "hub reachable");
+    const rec = await settled(hub, id);
+    expect(rec).toMatchObject({ status: "succeeded", node: "runner-a", attempt: 1 });
+    const types = (await hub.gateway.events({ id })).map((e) => e.type);
+    for (const bad of ["lease-lost", "lease-unavailable", "lease-expired"]) expect(types).not.toContain(bad);
+  }, 30_000);
+
   it("a runner that can't renew stops its job before the hub can reclaim it", async () => {
     const hub = await start("hub", []);
     // Every renewal from runner-a fails, as if the hub were cut off right after the lease.
