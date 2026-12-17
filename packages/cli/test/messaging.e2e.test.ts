@@ -126,6 +126,11 @@ describe("cue agent messaging against a real cued", () => {
     await cue(["claude-hook", "session-end"], hookEnv, JSON.stringify({ session_id: "sess-1", transcript_path: claude.transcript, cwd: "/work/planner", reason: "clear" }));
     const cleared = await cue(["claude-hook", "session-start"], hookEnv, hookInput({ session_id: "sess-2", source: "clear" }));
     expect(cleared.stdout).toContain("this session is the agent cli-test-node/lead");
+    expect((await cue(["name"], { CUE_SESSION_ID: "sess-2" })).stdout).toBe("cli-test-node/lead (also cli-test-node/planner)\n");
+    await cue(["send", "cli-test-node/lead", "after clear"]);
+    await waitFor(() => (claude.received.some((t) => t.includes("after clear")) ? true : undefined), 5000, "after clear");
+    await new Promise((r) => setTimeout(r, 500));
+    expect(claude.received.filter((t) => t.includes("after clear"))).toHaveLength(1);
 
     // Exit: the agent goes offline; messages wait.
     await cue(["claude-hook", "session-end"], hookEnv, JSON.stringify({ session_id: "sess-2", transcript_path: claude.transcript, cwd: "/work/planner", reason: "prompt_input_exit" }));

@@ -1,8 +1,11 @@
 # Agent messaging
 
-cue can carry messages between long-lived, interactive agent sessions (Claude Code today), on one
-machine or, with M5 replication, across nodes. It sits beside the job queue: headless `claude -p`
-jobs can `cue send`, but they don't receive.
+cue can carry messages between long-lived, interactive agent sessions (Claude Code today) on one
+host. Delivery across nodes (through M5's replicated history) is the next phase; until then a
+message reaches an agent only through the `cued` its session registered with.
+
+Messaging sits beside the job queue: headless `claude -p` jobs can `cue send`, but they don't
+receive.
 
 ## How it works
 
