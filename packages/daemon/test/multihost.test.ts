@@ -98,9 +98,13 @@ describe("several daemons sharing one queue (M5 phase 2)", () => {
     for (const n of all) await waitFor(async () => (JSON.stringify(await view(n)) === JSON.stringify(expected) ? true : undefined), 10_000, `${n.nodeId} jobs`);
     const events = async (n: Cued, id: JobId) => (await n.gateway.events({ id })).map((e) => `${e.at} ${e.type}`).sort();
     for (const id of Object.values(ids)) {
-      const want = await events(hub, id);
-      expect(want).toEqual(expect.arrayContaining([expect.stringMatching(/ submitted$/), expect.stringMatching(/ leased$/)]));
-      for (const n of all) await waitFor(async () => (JSON.stringify(await events(n, id)) === JSON.stringify(want) ? true : undefined), 10_000, `${n.nodeId} events`);
+      // Converged: every node holds the same events, through the runner's last one.
+      const agreed = await waitFor(async () => {
+        const seen = await Promise.all(all.map((n) => events(n, id)));
+        const first = JSON.stringify(seen[0]);
+        return seen.every((e) => JSON.stringify(e) === first) && seen[0]?.some((e) => e.endsWith(" finished")) ? seen[0] : undefined;
+      }, 10_000, `events of ${id} on every node`);
+      expect(agreed).toEqual(expect.arrayContaining([expect.stringMatching(/ submitted$/), expect.stringMatching(/ leased$/), expect.stringMatching(/ started$/)]));
     }
 
     // `logs` is answered by the node that ran the job, whichever gateway is asked.
