@@ -1,9 +1,11 @@
 import { join } from "node:path";
 import { createSystem, type System } from "libeam";
-import type { CueConfig } from "@cue/core";
+import { hubNode, type CueConfig } from "@cue/core";
 import type { HarnessAdapter } from "@cue/harness";
 import { localLeaseStore, openSqliteStore } from "@cue/store";
+import { CUED_ROLE, FilesServer, HistoryServer, LEASES_NAME, nodeActor, Replicator, systemPeers } from "./actors/cluster.js";
 import { Gateway } from "./actors/gateway.js";
+import { LeaseAuthority, remoteLeaseStore } from "./actors/leases.js";
 import { Scheduler } from "./actors/scheduler.js";
 import { createScriptHookRunner, type HookRunner } from "./hooks.js";
 import { createProcessController, type ProcessController } from "./process.js";
@@ -12,15 +14,22 @@ import { createNotifier } from "./notify.js";
 import { ensureDir, errorMessage, poolMap, type Runtime } from "./runtime.js";
 
 /**
- * Supervision tree:
+ * Supervision tree (every daemon; `<node>` is its `node.id`):
  *
  *   libeam system
- *   ├── Gateway     named "cue.gateway"; validates, routes, writes jobs, pokes the scheduler
- *   └── Scheduler   reclaims expired leases, leases queued jobs per pool within concurrency and quota,
- *       │           adopts this node's jobs after a restart
+ *   ├── LeaseAuthority  hub only, named "cue.leases": grants, renews and reclaims every lease
+ *   ├── HistoryServer   "cue.history:<node>": serves this node's history rows to peers
+ *   ├── FilesServer     "cue.files:<node>": serves `logs` for jobs that ran here
+ *   ├── Replicator      pulls missing history rows from every other daemon
+ *   ├── Gateway         "cue.gateway:<node>" (and "cue.gateway" on the hub): validates, routes,
+ *   │                   reads the local history, sends lease changes to the hub
+ *   └── Scheduler       "cue.scheduler:<node>": leases queued jobs for this node's pools within
+ *       │               concurrency and quota, adopts this node's jobs after a restart;
+ *       │               on the hub it also reclaims expired leases
  *       └── JobActor   one per attempt; walks prepare → run → post → finalize from the stored phase,
  *                      owns its harness process (start, tail, cancel, timeout) through the ProcessController
  *
+ * Without `cluster` in the config the node is its own hub and the tree is the same.
  * Harness processes are detached: stopping the daemon leaves them running and
  * a restarted daemon (same node id) re-attaches to them.
  */
@@ -56,56 +65,44 @@ export async function startCued(options: CuedOptions): Promise<Cued> {
   const now = () => Date.now();
   const store = openSqliteStore(join(config.dataDir, "cue.db"), { origin: config.node.id, now });
   const hooks = options.hooks ?? createScriptHookRunner();
-  const rt: Runtime = {
-    config,
-    store,
-    leases: localLeaseStore(store),
-    adapters: new Map(options.adapters.map((a) => [a.id, a])),
-    processes: options.processes ?? createProcessController(config.isolation),
-    hooks,
-    notify: createNotifier({ notifiers: config.notify, hooks, store }),
-    owner: config.node.id,
-    pools: poolMap(config),
-    baseEnv: options.baseEnv ?? process.env,
-    killGraceMs: options.killGraceMs ?? 10_000,
-    now,
-  };
-  for (const pool of config.pools) {
-    const adapter = rt.adapters.get(pool.harness);
-    if (!adapter) {
-      store.close();
-      throw new Error(`pool ${pool.harness}:${pool.account} uses unknown harness "${pool.harness}"`);
-    }
-    try {
-      adapter.validateOptions?.(pool.options);
-    } catch (err) {
-      store.close();
-      throw new Error(`pool ${pool.harness}:${pool.account} has invalid options: ${errorMessage(err)}`);
-    }
-  }
+  const hub = hubNode(config);
+  const isHub = hub === config.node.id;
 
   const network = options.network ?? { kind: "distributed" };
   let system: System;
   try {
+    // Only this node's pools need their harness here.
+    for (const pool of poolMap(config).values()) {
+      const adapter = options.adapters.find((a) => a.id === pool.harness);
+      if (!adapter) throw new Error(`pool ${pool.harness}:${pool.account} uses unknown harness "${pool.harness}"`);
+      try {
+        adapter.validateOptions?.(pool.options);
+      } catch (err) {
+        throw new Error(`pool ${pool.harness}:${pool.account} has invalid options: ${errorMessage(err)}`);
+      }
+    }
     if (network.kind === "local") {
+      if (config.cluster !== undefined) throw new Error("a cluster needs the distributed network");
       system = createSystem({ nodeId: config.node.id });
     } else {
       const cookie = network.cookie ?? process.env["CUE_COOKIE"];
       if (cookie === undefined || cookie.length < 16) throw new Error("CUE_COOKIE (at least 16 characters) is required");
+      const seeds = config.cluster?.peers ?? [];
       system = await createSystem({
         type: "distributed",
         nodeId: config.node.id,
         port: config.node.port,
         bindAddress: config.node.bindAddress,
         ...(config.node.advertiseAddress === undefined ? {} : { advertiseAddress: config.node.advertiseAddress }),
-        seedNodes: [],
+        seedNodes: [...seeds],
         cookie,
+        roles: isHub ? [CUED_ROLE, "hub"] : [CUED_ROLE],
         gossip: {
           gossipIntervalMs: config.node.gossipIntervalMs,
           cleanupIntervalMs: 2000,
           failureTimeoutMs: 5000,
           gossipFanout: 3,
-          seedNodes: [],
+          seedNodes: [...seeds],
         },
       });
     }
@@ -114,8 +111,41 @@ export async function startCued(options: CuedOptions): Promise<Cued> {
     throw err;
   }
 
-  const scheduler = system.spawn(Scheduler, { args: [rt] });
-  const gateway = system.spawn(Gateway, { name: GATEWAY_NAME, args: [rt, scheduler] });
+  const peers = systemPeers(system);
+  const leases = isHub
+    ? localLeaseStore(store)
+    : remoteLeaseStore({ store, hub, authority: () => peers.lookup(LEASES_NAME), timeoutMs: config.cluster?.leaseTimeoutMs ?? 5000 });
+  const rt: Runtime = {
+    config,
+    store,
+    leases,
+    adapters: new Map(options.adapters.map((a) => [a.id, a])),
+    processes: options.processes ?? createProcessController(config.isolation),
+    hooks,
+    notify: createNotifier({ notifiers: config.notify, hooks, store }),
+    owner: config.node.id,
+    pools: poolMap(config),
+    hub,
+    peers,
+    baseEnv: options.baseEnv ?? process.env,
+    killGraceMs: options.killGraceMs ?? 10_000,
+    now,
+  };
+
+  if (isHub) system.spawn(LeaseAuthority, { name: LEASES_NAME, args: [rt, store] });
+  system.spawn(HistoryServer, { name: nodeActor.history(config.node.id), args: [store] });
+  system.spawn(FilesServer, { name: nodeActor.files(config.node.id), args: [rt] });
+  let poke = (): void => undefined;
+  const replicator = system.spawn(Replicator, { args: [rt, peers, () => poke()] });
+  if (config.cluster !== undefined) {
+    // Catch up before scheduling, so adoption and the first lease see the current history.
+    await replicator.call("sync", config.cluster.leaseTimeoutMs).catch(() => 0);
+  }
+  const scheduler = system.spawn(Scheduler, { name: nodeActor.scheduler(config.node.id), args: [rt] });
+  poke = () => scheduler.cast("poke");
+  const gateway = system.spawn(Gateway, { name: nodeActor.gateway(config.node.id), args: [rt, scheduler] });
+  // The plain name, for clients that look up one gateway, belongs to the hub.
+  if (isHub) system.spawn(Gateway, { name: GATEWAY_NAME, args: [rt, scheduler] });
 
   let closed = false;
   return {

@@ -1,12 +1,14 @@
-import { createActor, type ActorRefFrom } from "libeam";
+import { createActor, type ActorRef, type ActorRefFrom } from "libeam";
 import { z } from "zod";
-import { JOB_STATUSES, JobIdSchema, JobSpecSchema, isTerminal, newJobId, type ClientVerb, type JobId } from "@cue/core";
+import { JOB_STATUSES, JobIdSchema, JobSpecSchema, isTerminal, newJobId, poolKey, poolNode, type ClientVerb, type JobId } from "@cue/core";
 import { route } from "@cue/router";
 import type { AuditRecord, JobRecord, StoredEvent } from "@cue/store";
 import { AuthError, canSee, clientName, createAuthenticator, GatewayError, type Caller } from "../auth.js";
 import { errorMessage, jobPaths, lastLines, type Runtime } from "../runtime.js";
 import type { JobRecordView } from "../types.js";
-import type { Scheduler, SchedulerStats } from "./scheduler.js";
+import { nodeActor } from "./cluster.js";
+import { LeaseUnavailableError } from "./leases.js";
+import type { Scheduler, SchedulerStats, WaitReason } from "./scheduler.js";
 
 export { GatewayError } from "../auth.js";
 
@@ -52,6 +54,38 @@ const AUDITED: ReadonlySet<ClientVerb> = new Set(["submit", "cancel"]);
  */
 export const Gateway = createActor((_ctx, self, rt: Runtime, scheduler: ActorRefFrom<typeof Scheduler>) => {
   const auth = createAuthenticator(rt.config, rt.store);
+  const callTimeoutMs = Math.min(rt.config.cluster?.leaseTimeoutMs ?? 5000, 5000);
+
+  /** Node running `pool`, or null when no configured pool has that key. */
+  function nodeOf(pool: string): string | null {
+    const cfg = rt.config.pools.find((p) => poolKey(p) === pool);
+    return cfg === undefined ? null : poolNode(rt.config, cfg);
+  }
+
+  /** Another daemon's actor by name; null when that node isn't in the cluster now. */
+  async function onNode(node: string, name: string): Promise<ActorRef | null> {
+    if (!rt.peers.others().includes(node)) return null;
+    return rt.peers.lookup(name);
+  }
+
+  /** Lease changes go to the hub: report it plainly when it can't be reached. */
+  async function viaHub<T>(what: string, fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn();
+    } catch (err) {
+      if (err instanceof LeaseUnavailableError) throw new GatewayError(`${what} needs the hub (${rt.hub}), which is unreachable; try again later (${err.message})`);
+      throw err;
+    }
+  }
+
+  /** Wakes the scheduler of every node that runs one of `pools`. */
+  async function pokeSchedulers(pools: readonly string[]): Promise<void> {
+    const nodes = new Set(pools.map(nodeOf).filter((n): n is string => n !== null));
+    for (const node of nodes) {
+      if (node === rt.owner) scheduler.cast("poke");
+      else (await onNode(node, nodeActor.scheduler(node)).catch(() => null))?.cast({ method: "poke", args: [] });
+    }
+  }
 
   function audit(caller: string | null, method: ClientVerb, ok: boolean, reason: string | null, jobId: string | null): void {
     try {
@@ -110,13 +144,13 @@ export const Gateway = createActor((_ctx, self, rt: Runtime, scheduler: ActorRef
       );
     }
     const id = newJobId();
-    await rt.leases.insertJob({ id, spec: normalised, candidates: decision.candidates, client: clientName(caller) });
+    await viaHub("submit", () => rt.leases.insertJob({ id, spec: normalised, candidates: decision.candidates, client: clientName(caller) }));
     rt.store.appendEvent({
       jobId: id,
       type: "submitted",
       data: { client: clientName(caller), requester: spec.requester, rule: decision.rule, candidates: decision.candidates },
     });
-    scheduler.cast("poke");
+    await pokeSchedulers(decision.candidates);
     return { id, rule: decision.rule, candidates: decision.candidates };
   }
 
@@ -124,7 +158,66 @@ export const Gateway = createActor((_ctx, self, rt: Runtime, scheduler: ActorRef
     const rec = rt.store.getJob(parse(JobIdSchema, input, "job id"));
     if (!rec || !canSee(caller, rec.client)) return null;
     if (rec.status !== "queued") return rec;
-    return { ...rec, waiting: await scheduler.call("waitReasons", rec.id) };
+    return { ...rec, waiting: await waitReasons(rec) };
+  }
+
+  /** Lane reasons from the local history, pool reasons from the node that runs each candidate. */
+  async function waitReasons(job: JobRecord): Promise<WaitReason[]> {
+    const reasons: WaitReason[] = [];
+    const laneName = job.spec.lane;
+    const lane = laneName === undefined ? undefined : rt.config.lanes[laneName];
+    if (laneName !== undefined && lane !== undefined) {
+      if (!lane.enabled) reasons.push({ kind: "lane", lane: laneName, blocker: "disabled" });
+      else if ((rt.store.activeLaneCounts()[laneName] ?? 0) >= lane.concurrency) reasons.push({ kind: "lane", lane: laneName, blocker: "full" });
+    }
+    const asked = new Map<string, readonly WaitReason[] | null>();
+    for (const pool of job.candidates) {
+      const node = nodeOf(pool);
+      if (node === null) {
+        reasons.push({ kind: "unknown-pool", pool });
+        continue;
+      }
+      if (!asked.has(node)) asked.set(node, await poolReasonsOn(node, job));
+      const answer = asked.get(node);
+      if (answer === null || answer === undefined) reasons.push({ kind: "node-unreachable", pool, node });
+      else reasons.push(...answer.filter((r) => "pool" in r && r.pool === pool));
+    }
+    return reasons;
+  }
+
+  async function poolReasonsOn(node: string, job: JobRecord): Promise<readonly WaitReason[] | null> {
+    if (node === rt.owner) return scheduler.call("poolReasons", job);
+    try {
+      const ref = await onNode(node, nodeActor.scheduler(node));
+      if (ref === null) return null;
+      const reply: WaitReason[] = await ref.call({ method: "poolReasons", args: [job] }, callTimeoutMs);
+      return reply;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Every node's scheduler stats, merged; nodes that don't answer are listed in `unreachable`. */
+  async function clusterStats(): Promise<SchedulerStats> {
+    const own = await scheduler.call("stats");
+    const nodes = [...new Set(rt.config.pools.map((p) => poolNode(rt.config, p)))].filter((n) => n !== rt.owner);
+    const running: Record<string, readonly string[]> = { ...own.running };
+    const paused: Record<string, number | null> = { ...own.paused };
+    const budgets = { ...own.budgets };
+    const unreachable: string[] = [];
+    for (const node of nodes) {
+      try {
+        const ref = await onNode(node, nodeActor.scheduler(node));
+        if (ref === null) throw new Error("unreachable");
+        const other: SchedulerStats = await ref.call({ method: "stats", args: [] }, callTimeoutMs);
+        Object.assign(running, other.running);
+        Object.assign(paused, other.paused);
+        Object.assign(budgets, other.budgets);
+      } catch {
+        unreachable.push(node);
+      }
+    }
+    return { ...own, running, paused, budgets, ...(unreachable.length === 0 ? {} : { unreachable }) };
   }
 
   function list(caller: Caller, input: unknown): readonly JobRecord[] {
@@ -141,16 +234,26 @@ export const Gateway = createActor((_ctx, self, rt: Runtime, scheduler: ActorRef
   async function cancel(caller: Caller, input: unknown): Promise<CancelReply> {
     const jobId = parse(JobIdSchema, input, "job id");
     const before = visibleJob(caller, jobId);
-    const after = (await rt.leases.requestCancel(jobId)) ?? before;
+    const after = (await viaHub("cancel", () => rt.leases.requestCancel(jobId))) ?? before;
     const accepted = !isTerminal(before.status);
     if (accepted) rt.store.appendEvent({ jobId, type: "cancel-requested", data: { client: clientName(caller) } });
     return { id: jobId, accepted, status: after.status };
   }
 
-  function logs(caller: Caller, input: unknown): string[] {
+  /** The job's output, read on the node that ran it. */
+  async function logs(caller: Caller, input: unknown): Promise<string[]> {
     const q = parse(LogsQuerySchema, input, "logs query");
-    visibleJob(caller, q.id);
-    return lastLines(jobPaths(rt.config.dataDir, q.id).stdout, q.lines ?? 100);
+    const rec = visibleJob(caller, q.id);
+    const lines = q.lines ?? 100;
+    if (rec.node === null || rec.node === rt.owner) return lastLines(jobPaths(rt.config.dataDir, q.id).stdout, lines);
+    const ref = await onNode(rec.node, nodeActor.files(rec.node)).catch(() => null);
+    if (ref === null) throw new GatewayError(`job ${q.id} ran on node ${rec.node}, which is unreachable`);
+    try {
+      const out: string[] = await ref.call({ method: "tail", args: [q.id, lines] }, callTimeoutMs);
+      return out;
+    } catch (err) {
+      throw new GatewayError(`job ${q.id} ran on node ${rec.node}, which did not answer: ${errorMessage(err)}`);
+    }
   }
 
   function events(caller: Caller, input: unknown): readonly StoredEvent[] {
@@ -174,6 +277,6 @@ export const Gateway = createActor((_ctx, self, rt: Runtime, scheduler: ActorRef
     .onCall("cancel", (req: unknown) => serve("cancel", req, (c, a) => cancel(c, a[0]), (reply) => reply.id))
     .onCall("logs", (req: unknown) => serve("logs", req, (c, a) => logs(c, a[0])))
     .onCall("events", (req: unknown) => serve("events", req, (c, a) => events(c, a[0])))
-    .onCall("stats", (req: unknown) => serve("stats", req, (): Promise<SchedulerStats> => scheduler.call("stats")))
+    .onCall("stats", (req: unknown) => serve("stats", req, () => clusterStats()))
     .onCall("audit", (req: unknown) => serve("audit", req, (c, a) => readAudit(c, a[0])));
 });

@@ -1,8 +1,9 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { poolKey, type CueConfig, type JobId, type PoolConfig } from "@cue/core";
+import { poolKey, poolNode, type CueConfig, type JobId, type PoolConfig } from "@cue/core";
 import type { HarnessAdapter } from "@cue/harness";
 import type { HistoryStore, LeaseStore } from "@cue/store";
+import type { Peers } from "./actors/cluster.js";
 import type { HookRunner } from "./hooks.js";
 import type { Notify } from "./notify.js";
 import type { ProcessController } from "./process.js";
@@ -19,9 +20,14 @@ export interface Runtime {
   readonly hooks: HookRunner;
   /** Delivers `notify` entries for a finished job (best effort, never rejects). */
   readonly notify: Notify;
-  /** Lease owner for this node. Stable across restarts so a restarted daemon adopts its own jobs. */
+  /** Lease owner for this node (its `node.id`). Stable across restarts so a restarted daemon adopts its own jobs. */
   readonly owner: string;
+  /** Pools this node runs (bound to its `node.id`). `config.pools` lists every pool in the cluster. */
   readonly pools: ReadonlyMap<string, PoolConfig>;
+  /** `node.id` of the lease authority; equal to `owner` on the hub and on a single node. */
+  readonly hub: string;
+  /** Other daemons and their actors. */
+  readonly peers: Peers;
   /** Base environment for harness processes (default: the daemon's own). */
   readonly baseEnv: Readonly<Record<string, string | undefined>>;
   /** Grace between SIGTERM and SIGKILL when stopping a harness. */
@@ -29,8 +35,9 @@ export interface Runtime {
   readonly now: () => number;
 }
 
+/** The pools `config.node.id` runs, by pool key. */
 export function poolMap(config: CueConfig): Map<string, PoolConfig> {
-  return new Map(config.pools.map((p) => [poolKey(p), p]));
+  return new Map(config.pools.filter((p) => poolNode(config, p) === config.node.id).map((p) => [poolKey(p), p]));
 }
 
 /** Per-job files: `<dataDir>/jobs/<id>/{job.json,stdout,stderr,exit-code,result.json}`. */

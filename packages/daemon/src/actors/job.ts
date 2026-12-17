@@ -4,6 +4,7 @@ import { z } from "zod";
 import { poolKey, TERMINAL_STATUSES, type HookConfig, type JobResult, type JobSpec, type PoolConfig, type TerminalStatus } from "@cue/core";
 import type { HarnessEvent } from "@cue/harness";
 import { StaleLeaseError, type Lease } from "@cue/store";
+import { LeaseUnavailableError } from "./leases.js";
 import type { HookPoint, PreRunOutput } from "../hooks.js";
 import { tailLines, type LineTail } from "../process.js";
 import { ensureDir, errorMessage, jobPaths, writeJson, type Runtime } from "../runtime.js";
@@ -97,6 +98,9 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
   const paths = jobPaths(rt.config.dataDir, id);
   const adapter = rt.adapters.get(pool.harness);
   const ttlMs = rt.config.limits.leaseTtlSec * 1000;
+  // When the lease was last granted or renewed, by this node's clock: the hub stamps
+  // `expiresAt` with its own clock, so the two are never compared.
+  let renewedAt = rt.now();
   const parsedRuntime = AttemptSchema.safeParse(rt.store.getRuntime(id));
   let st: Attempt = parsedRuntime.success ? parsedRuntime.data : freshAttempt();
   let tail: LineTail | null = null;
@@ -125,6 +129,12 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
     try {
       await step();
     } catch (err) {
+      if (err instanceof LeaseUnavailableError) {
+        // The hub didn't answer. The harness keeps running; the next tick retries, and if the
+        // lease expires meanwhile the hub reclaims it and this holder's late writes are fenced out.
+        event("lease-unavailable", { message: err.message });
+        return;
+      }
       if (err instanceof StaleLeaseError) {
         // Someone else owns the job now; make sure our harness doesn't keep working on it.
         if (st.handle) rt.processes.kill(st.handle, "SIGKILL");
@@ -470,7 +480,10 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
   }
 
   async function tick(): Promise<void> {
-    if (lease.expiresAt - rt.now() < ttlMs / 2) lease = await rt.leases.renewLease({ lease, ttlMs, now: rt.now() });
+    if (rt.now() - renewedAt >= ttlMs / 2) {
+      lease = await rt.leases.renewLease({ lease, ttlMs, now: rt.now() });
+      renewedAt = rt.now();
+    }
     if (busy) {
       if (!st.cancelSeen && rt.store.getJob(id)?.cancelRequested) st = { ...st, cancelSeen: true };
       return;
