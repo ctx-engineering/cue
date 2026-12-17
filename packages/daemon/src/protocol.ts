@@ -1,6 +1,7 @@
 import type { ActorRef } from "libeam";
 import type { SignedRequest } from "@cue/core";
-import type { AuditRecord, StoredEvent } from "@cue/store";
+import type { AuditRecord, MessageRecord, StoredEvent } from "@cue/store";
+import type { AgentView, SendReply } from "./messaging/service.js";
 import type { CancelReply, SubmitReply } from "./actors/gateway.js";
 import type { JobRecordView, SchedulerStats } from "./types.js";
 
@@ -24,7 +25,7 @@ export const nodeActor = {
   files: (node: string) => `cue.files:${node}`,
 } as const;
 
-export type GatewayMethod = "ping" | "submit" | "status" | "list" | "cancel" | "logs" | "events" | "stats" | "audit";
+export type GatewayMethod = "ping" | "submit" | "status" | "list" | "cancel" | "logs" | "events" | "stats" | "audit" | "send" | "receive" | "sent";
 
 /** Wraps a call's arguments into the request the Gateway expects, signing it when the client has a key. */
 export type Signer = (method: string, args: readonly unknown[]) => SignedRequest;
@@ -43,6 +44,16 @@ export interface GatewayClient {
   events(query: { id: string; afterSeq?: number }): Promise<readonly StoredEvent[]>;
   stats(): Promise<SchedulerStats>;
   audit(query?: { limit?: number; client?: string }): Promise<readonly AuditRecord[]>;
+  /** Agent messaging (verb `send`): send to an alias. */
+  send(input: { to: string; body: string; replyTo?: string }): Promise<SendReply>;
+  /** Agent messaging (verb `send`): the agents there are, and whether they are online. */
+  agents(): Promise<readonly AgentView[]>;
+  /** Agent messaging (verb `receive`): an agent's unacked messages (all with `all`), oldest first. Never acks. */
+  inbox(query: { agent: string; all?: boolean; limit?: number }): Promise<readonly MessageRecord[]>;
+  /** Agent messaging (verb `receive`): acks messages to `agent`. */
+  ack(input: { agent: string; ids: readonly string[] }): Promise<readonly string[]>;
+  /** Agent messaging (verb `sent`): messages this client sent, newest first. */
+  sent(query?: { limit?: number }): Promise<readonly MessageRecord[]>;
 }
 
 /**
@@ -65,5 +76,10 @@ export function gatewayClient(ref: ActorRef, options: { signer?: Signer; timeout
     events: (query) => call("events", [query]),
     stats: () => call("stats", []),
     audit: (query) => call("audit", query === undefined ? [] : [query]),
+    send: (input) => call("send", [{ op: "send", ...input }]),
+    agents: () => call("send", [{ op: "agents" }]),
+    inbox: (query) => call("receive", [{ op: "inbox", ...query }]),
+    ack: (input) => call("receive", [{ op: "ack", ...input }]),
+    sent: (query) => call("sent", [query ?? {}]),
   };
 }
