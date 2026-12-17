@@ -16,11 +16,15 @@ describe("cue CLI against a real cued", () => {
     buildAll();
     daemon = await startDaemon("cue-cli-");
     env = daemon.env;
-    expect(daemon.log()).toMatch(/warning: no clients configured/);
   }, 120_000);
 
   afterAll(async () => {
     await daemon?.stop();
+  });
+
+  it("warns at startup that no clients are configured", async () => {
+    // cued writes the warning just after its "up;" line, which is all startDaemon waits for.
+    await expect.poll(() => daemon.log(), { timeout: 5_000 }).toMatch(/warning: no clients configured/);
   });
 
   it("submits from stdin, then shows status, list and logs", async () => {
