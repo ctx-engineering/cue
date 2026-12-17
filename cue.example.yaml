@@ -85,7 +85,7 @@ clients:
     maxMinutes: 30
   ops:
     publicKey: rFdjuhGg2ECQIz6fTF0_-znDlmyk2F4XE1DEixJHOZg   # example key; replace with yours
-    verbs: [status, list, cancel, logs, events, stats, audit]
+    verbs: [status, list, cancel, logs, events, stats, audit, send, receive, sent]
     scope: all
 
 auth:
@@ -93,3 +93,13 @@ auth:
 
 safety:
   onDenial: block            # flag (default): keep the status, add `permission-denied`; block: end as `blocked`
+
+# Agent messaging between long-lived sessions (docs/agent-messaging.md). On by default.
+messaging:
+  client: ops                # the client local sessions act as; required when clients are configured
+  # socket: /path/agent.sock  # default: ~/.cue/agent.sock (mode 0600)
+  maxBytes: 65536
+  redeliverAfterSec: 120
+  maxDeliveries: 5
+  ackTimeoutSec: 10
+  aliasReserveDays: 30       # a released alias stays reserved this long
