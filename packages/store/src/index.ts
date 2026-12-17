@@ -6,13 +6,38 @@ import {
   JobResultSchema,
   JobSpecSchema,
   PHASES,
+  newAgentId,
   isTerminal,
   type JobId,
   type JobResult,
   type JobSpec,
   type JobStatus,
   type Phase,
+  type AgentId,
+  type MessageId,
 } from "@cue/core";
+import {
+  AGENT_STATE_SQL,
+  ALIAS_STATE_SQL,
+  AgentRowSchema,
+  AgentStateSchema,
+  AliasRowSchema,
+  AliasStateSchema,
+  AliasTakenError,
+  MESSAGE_STATE_SQL,
+  MESSAGING_SCHEMA,
+  MessageRowSchema,
+  MessageStateSchema,
+  STATUS_RANK_SQL,
+  toAlias,
+  toMessage,
+  type AgentRecord,
+  type AliasRecord,
+  type MessageQuery,
+  type MessageRecord,
+} from "./messaging.js";
+
+export * from "./messaging.js";
 
 /** A row in the `jobs` table. The store is the source of truth; actors are rebuilt from it at boot. */
 export interface JobRecord {
@@ -121,11 +146,13 @@ export interface HistoryRow {
    * `job`: the job's full state after the change (lease expiry and holder runtime
    * excluded: those stay with the lease holder). `pause`: `{ pool, until }`.
    * `event`: `{ type, data }`. `audit`: the audit record without its local `seq`.
+   * `agent`, `alias` and `message`: the row's full state in column names. A
+   * message's status only moves forward when rows are merged.
    */
   readonly data: unknown;
 }
 
-export const HISTORY_KINDS = ["job", "pause", "event", "audit"] as const;
+export const HISTORY_KINDS = ["job", "pause", "event", "audit", "agent", "alias", "message"] as const;
 export type HistoryKind = (typeof HISTORY_KINDS)[number];
 
 /** Whether a queued job may be leased by `pool` under a {@link LeaseQuery}. */
@@ -249,6 +276,52 @@ export interface Store {
    * were new.
    */
   applyHistory(rows: readonly HistoryRow[]): number;
+
+  // Agent messaging. Agents, aliases and messages are history rows like jobs.
+
+  /** The agent a harness session registered as, if any (retired agents included). */
+  agentBySession(sessionId: string): AgentRecord | null;
+  getAgent(id: AgentId): AgentRecord | null;
+  createAgent(input: { client: string; sessionId: string | null; node: string }): AgentRecord;
+  /** Records that the agent's session was seen now (register, resume). */
+  touchAgent(id: AgentId): void;
+  /** Moves the agent to a new harness session id (Claude Code `/clear` keeps the process, not the id). */
+  setAgentSession(input: { id: AgentId; sessionId: string }): void;
+  /** Agents that are not retired, oldest first. */
+  listAgents(query?: { client?: string }): readonly AgentRecord[];
+  /** An alias's row, released or not. */
+  aliasInfo(alias: string): AliasRecord | null;
+  /**
+   * Binds `alias` to `agentId`; with `primary` it becomes the agent's primary
+   * alias and the previous primary stays as a plain alias. Throws
+   * {@link AliasTakenError} when another agent holds the alias, or released it
+   * less than `reserveMs` ago. Rebinding an alias the agent already holds only
+   * updates `primary`.
+   */
+  bindAlias(input: { alias: string; agentId: AgentId; primary: boolean; reserveMs: number }): AliasRecord;
+  /** Releases an alias the agent holds; returns false when it doesn't hold it. A released primary is replaced by the agent's oldest alias. */
+  releaseAlias(input: { alias: string; agentId: AgentId }): boolean;
+  insertMessage(input: {
+    id: MessageId;
+    fromClient: string | null;
+    fromAgent: AgentId | null;
+    fromAlias: string | null;
+    toAgent: AgentId;
+    toAlias: string;
+    body: string;
+    replyTo: string | null;
+  }): MessageRecord;
+  getMessage(id: MessageId): MessageRecord | null;
+  /** Counts a delivery attempt; a pending message becomes delivered. `null` if unknown. */
+  markDelivered(id: MessageId): MessageRecord | null;
+  /** The receiving session queued the message. `null` if unknown. */
+  ackMessage(id: MessageId): MessageRecord | null;
+  /** Gives up on an unacked message. `null` if unknown. */
+  markUndeliverable(id: MessageId): MessageRecord | null;
+  /** Pending and delivered messages to `agentId`, oldest first. */
+  unacked(agentId: AgentId): readonly MessageRecord[];
+  /** Newest first. */
+  listMessages(query: MessageQuery): readonly MessageRecord[];
   close(): void;
 }
 
@@ -303,7 +376,7 @@ export function localLeaseStore(store: Store): LeaseStore {
   };
 }
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 const AUTH_SCHEMA = `
 CREATE TABLE IF NOT EXISTS nonces (
@@ -379,7 +452,7 @@ CREATE TABLE IF NOT EXISTS events (
   data TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS events_job ON events (job_id, seq);
-${POOL_STATE_SCHEMA}${AUTH_SCHEMA}${HISTORY_SCHEMA}`;
+${POOL_STATE_SCHEMA}${AUTH_SCHEMA}${HISTORY_SCHEMA}${MESSAGING_SCHEMA}`;
 
 /** Parses a JSON text column, then validates it with `schema`. */
 const json = <T extends z.ZodType>(schema: T) =>
@@ -564,6 +637,7 @@ function migrate(db: DatabaseSync, origin: string, now: () => number): void {
         db.exec(HISTORY_SCHEMA);
         backfillHistory(db, origin, isoAt(now()));
       }
+      if (version >= 1 && version < 6) db.exec(MESSAGING_SCHEMA);
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     });
   }
@@ -1135,6 +1209,41 @@ class SqliteStore implements Store {
         this.projectEvent(row.jobId, row.at, e.type, e.data);
         return;
       }
+      case "agent": {
+        const a = AgentStateSchema.parse(row.data);
+        this.run(
+          `INSERT INTO agents (id, client, session_id, node, created_at, last_seen, retired_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (id) DO UPDATE SET client = excluded.client, session_id = excluded.session_id, node = excluded.node,
+             last_seen = MAX(last_seen, excluded.last_seen), retired_at = COALESCE(excluded.retired_at, retired_at)`,
+          a.id, a.client, a.session_id, a.node, a.created_at, a.last_seen, a.retired_at,
+        );
+        return;
+      }
+      case "alias": {
+        const a = AliasStateSchema.parse(row.data);
+        this.run(
+          `INSERT INTO aliases (alias, agent_id, is_primary, since, released_at) VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT (alias) DO UPDATE SET agent_id = excluded.agent_id, is_primary = excluded.is_primary,
+             since = excluded.since, released_at = excluded.released_at`,
+          a.alias, a.agent_id, a.is_primary, a.since, a.released_at,
+        );
+        return;
+      }
+      case "message": {
+        const m = MessageStateSchema.parse(row.data);
+        this.run(
+          `INSERT INTO messages (id, at, from_client, from_agent, from_alias, to_agent, to_alias, body, reply_to, status,
+             deliveries, delivered_at, acked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (id) DO UPDATE SET
+             status = CASE WHEN ${STATUS_RANK_SQL("excluded.status")} > ${STATUS_RANK_SQL("status")} THEN excluded.status ELSE status END,
+             deliveries = MAX(deliveries, excluded.deliveries),
+             delivered_at = COALESCE(delivered_at, excluded.delivered_at),
+             acked_at = COALESCE(acked_at, excluded.acked_at)`,
+          m.id, m.at, m.from_client, m.from_agent, m.from_alias, m.to_agent, m.to_alias, m.body, m.reply_to, m.status,
+          m.deliveries, m.delivered_at, m.acked_at,
+        );
+        return;
+      }
       case "audit": {
         const a = AuditStateSchema.parse(row.data);
         this.run(
@@ -1149,6 +1258,238 @@ class SqliteStore implements Store {
         return;
       }
     }
+  }
+
+  // ---- agent messaging ----
+
+  private recordAgent(id: string): void {
+    const row = z.object({ state: z.string() }).parse(this.db.prepare(`SELECT ${AGENT_STATE_SQL} AS state FROM agents WHERE id = ?`).get(id));
+    this.append("agent", null, row.state);
+  }
+
+  private recordAlias(alias: string): void {
+    const row = z.object({ state: z.string() }).parse(this.db.prepare(`SELECT ${ALIAS_STATE_SQL} AS state FROM aliases WHERE alias = ?`).get(alias));
+    this.append("alias", null, row.state);
+  }
+
+  private recordMessage(id: string): void {
+    const row = z.object({ state: z.string() }).parse(this.db.prepare(`SELECT ${MESSAGE_STATE_SQL} AS state FROM messages WHERE id = ?`).get(id));
+    this.append("message", null, row.state);
+  }
+
+  private agentFromRow(raw: unknown): AgentRecord {
+    const row = AgentRowSchema.parse(raw);
+    const aliases = this.db
+      .prepare("SELECT * FROM aliases WHERE agent_id = ? AND released_at IS NULL ORDER BY is_primary DESC, since ASC, alias ASC")
+      .all(row.id)
+      .map((r) => toAlias(AliasRowSchema.parse(r)));
+    const primary = aliases.find((a) => a.primary)?.alias ?? null;
+    return {
+      id: row.id,
+      client: row.client,
+      sessionId: row.session_id,
+      node: row.node,
+      createdAt: row.created_at,
+      lastSeen: row.last_seen,
+      retiredAt: row.retired_at,
+      primary,
+      aliases: aliases.map((a) => a.alias),
+    };
+  }
+
+  agentBySession(sessionId: string): AgentRecord | null {
+    const raw = this.db.prepare("SELECT * FROM agents WHERE session_id = ?").get(sessionId);
+    return raw === undefined ? null : this.agentFromRow(raw);
+  }
+
+  getAgent(id: AgentId): AgentRecord | null {
+    const raw = this.db.prepare("SELECT * FROM agents WHERE id = ?").get(id);
+    return raw === undefined ? null : this.agentFromRow(raw);
+  }
+
+  createAgent(input: { client: string; sessionId: string | null; node: string }): AgentRecord {
+    return tx(this.db, () => {
+      const id = newAgentId();
+      const at = this.iso();
+      this.run(
+        "INSERT INTO agents (id, client, session_id, node, created_at, last_seen) VALUES (?, ?, ?, ?, ?, ?)",
+        id, input.client, input.sessionId, input.node, at, at,
+      );
+      this.recordAgent(id);
+      const agent = this.getAgent(id);
+      if (!agent) throw new Error(`agent ${id} vanished`);
+      return agent;
+    });
+  }
+
+  touchAgent(id: AgentId): void {
+    tx(this.db, () => {
+      if (this.run("UPDATE agents SET last_seen = ? WHERE id = ?", this.iso(), id) > 0) this.recordAgent(id);
+    });
+  }
+
+  setAgentSession(input: { id: AgentId; sessionId: string }): void {
+    tx(this.db, () => {
+      if (this.run("UPDATE agents SET session_id = ?, last_seen = ? WHERE id = ?", input.sessionId, this.iso(), input.id) > 0) this.recordAgent(input.id);
+    });
+  }
+
+  listAgents(query: { client?: string } = {}): readonly AgentRecord[] {
+    const rows =
+      query.client === undefined
+        ? this.db.prepare("SELECT * FROM agents WHERE retired_at IS NULL ORDER BY created_at, id").all()
+        : this.db.prepare("SELECT * FROM agents WHERE retired_at IS NULL AND client = ? ORDER BY created_at, id").all(query.client);
+    return rows.map((r) => this.agentFromRow(r));
+  }
+
+  aliasInfo(alias: string): AliasRecord | null {
+    const raw = this.db.prepare("SELECT * FROM aliases WHERE alias = ?").get(alias);
+    return raw === undefined ? null : toAlias(AliasRowSchema.parse(raw));
+  }
+
+  bindAlias(input: { alias: string; agentId: AgentId; primary: boolean; reserveMs: number }): AliasRecord {
+    return tx(this.db, () => {
+      const existing = this.aliasInfo(input.alias);
+      if (existing && existing.agentId !== input.agentId) {
+        const reservedUntil = existing.releasedAt === null ? Infinity : Date.parse(existing.releasedAt) + input.reserveMs;
+        if (this.now() < reservedUntil) throw new AliasTakenError(input.alias, existing.agentId);
+      }
+      if (input.primary) {
+        const demoted = this.db
+          .prepare("SELECT alias FROM aliases WHERE agent_id = ? AND is_primary = 1 AND alias <> ?")
+          .all(input.agentId, input.alias)
+          .map((r) => z.object({ alias: z.string() }).parse(r).alias);
+        for (const alias of demoted) {
+          this.run("UPDATE aliases SET is_primary = 0 WHERE alias = ?", alias);
+          this.recordAlias(alias);
+        }
+      }
+      const keep = existing !== null && existing.agentId === input.agentId && existing.releasedAt === null;
+      // A plain bind of an alias the agent already holds keeps it primary when it is the only one.
+      const primary = input.primary || (keep && existing.primary);
+      this.run(
+        `INSERT INTO aliases (alias, agent_id, is_primary, since, released_at) VALUES (?, ?, ?, ?, NULL)
+         ON CONFLICT (alias) DO UPDATE SET agent_id = excluded.agent_id, is_primary = excluded.is_primary,
+           since = CASE WHEN ? THEN since ELSE excluded.since END, released_at = NULL`,
+        input.alias, input.agentId, primary ? 1 : 0, this.iso(), keep ? 1 : 0,
+      );
+      // An agent always has a primary while it holds any alias.
+      const hasPrimary = this.db.prepare("SELECT 1 FROM aliases WHERE agent_id = ? AND is_primary = 1 AND released_at IS NULL").get(input.agentId);
+      if (hasPrimary === undefined) this.run("UPDATE aliases SET is_primary = 1 WHERE alias = ?", input.alias);
+      this.recordAlias(input.alias);
+      const bound = this.aliasInfo(input.alias);
+      if (!bound) throw new Error(`alias ${input.alias} vanished`);
+      return bound;
+    });
+  }
+
+  releaseAlias(input: { alias: string; agentId: AgentId }): boolean {
+    return tx(this.db, () => {
+      const existing = this.aliasInfo(input.alias);
+      if (!existing || existing.agentId !== input.agentId || existing.releasedAt !== null) return false;
+      this.run("UPDATE aliases SET released_at = ?, is_primary = 0 WHERE alias = ?", this.iso(), input.alias);
+      this.recordAlias(input.alias);
+      if (existing.primary) {
+        const next = this.db
+          .prepare("SELECT alias FROM aliases WHERE agent_id = ? AND released_at IS NULL ORDER BY since ASC, alias ASC LIMIT 1")
+          .get(input.agentId);
+        if (next !== undefined) {
+          const alias = z.object({ alias: z.string() }).parse(next).alias;
+          this.run("UPDATE aliases SET is_primary = 1 WHERE alias = ?", alias);
+          this.recordAlias(alias);
+        }
+      }
+      return true;
+    });
+  }
+
+  insertMessage(input: {
+    id: MessageId;
+    fromClient: string | null;
+    fromAgent: AgentId | null;
+    fromAlias: string | null;
+    toAgent: AgentId;
+    toAlias: string;
+    body: string;
+    replyTo: string | null;
+  }): MessageRecord {
+    return tx(this.db, () => {
+      this.run(
+        `INSERT INTO messages (id, at, from_client, from_agent, from_alias, to_agent, to_alias, body, reply_to, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`,
+        input.id, this.iso(), input.fromClient, input.fromAgent, input.fromAlias, input.toAgent, input.toAlias, input.body, input.replyTo,
+      );
+      this.recordMessage(input.id);
+      const rec = this.getMessage(input.id);
+      if (!rec) throw new Error(`message ${input.id} vanished`);
+      return rec;
+    });
+  }
+
+  getMessage(id: MessageId): MessageRecord | null {
+    const raw = this.db.prepare("SELECT * FROM messages WHERE id = ?").get(id);
+    return raw === undefined ? null : toMessage(MessageRowSchema.parse(raw));
+  }
+
+  /** Applies `sql` (with `?` = now, then id) to one message and records it, unless nothing changed. */
+  private updateMessage(id: MessageId, sql: string): MessageRecord | null {
+    return tx(this.db, () => {
+      if (this.run(sql, this.iso(), id) > 0) this.recordMessage(id);
+      return this.getMessage(id);
+    });
+  }
+
+  markDelivered(id: MessageId): MessageRecord | null {
+    return this.updateMessage(
+      id,
+      `UPDATE messages SET deliveries = deliveries + 1, status = CASE WHEN status = 'pending' THEN 'delivered' ELSE status END,
+         delivered_at = COALESCE(delivered_at, ?) WHERE id = ? AND status IN ('pending', 'delivered')`,
+    );
+  }
+
+  ackMessage(id: MessageId): MessageRecord | null {
+    return this.updateMessage(id, "UPDATE messages SET status = 'acked', acked_at = ? WHERE id = ? AND status <> 'acked'");
+  }
+
+  markUndeliverable(id: MessageId): MessageRecord | null {
+    return this.updateMessage(
+      id,
+      "UPDATE messages SET status = 'undeliverable', delivered_at = COALESCE(delivered_at, ?) WHERE id = ? AND status IN ('pending', 'delivered')",
+    );
+  }
+
+  unacked(agentId: AgentId): readonly MessageRecord[] {
+    return this.db
+      .prepare("SELECT * FROM messages WHERE to_agent = ? AND status IN ('pending', 'delivered') ORDER BY at ASC, rowid ASC")
+      .all(agentId)
+      .map((r) => toMessage(MessageRowSchema.parse(r)));
+  }
+
+  listMessages(query: MessageQuery): readonly MessageRecord[] {
+    const where: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (query.toAgent !== undefined) {
+      where.push("to_agent = ?");
+      params.push(query.toAgent);
+    }
+    if (query.fromClient !== undefined) {
+      where.push("from_client = ?");
+      params.push(query.fromClient);
+    }
+    if (query.fromAgent !== undefined) {
+      where.push("from_agent = ?");
+      params.push(query.fromAgent);
+    }
+    if (query.status !== undefined && query.status.length > 0) {
+      where.push(`status IN (${query.status.map(() => "?").join(", ")})`);
+      params.push(...query.status);
+    }
+    const sql = `SELECT * FROM messages ${where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY at DESC, rowid DESC LIMIT ?`;
+    params.push(Math.max(1, Math.trunc(query.limit ?? 50)));
+    return this.db
+      .prepare(sql)
+      .all(...params)
+      .map((r) => toMessage(MessageRowSchema.parse(r)));
   }
 
   readEvents(input: { jobId: JobId; afterSeq?: number; limit?: number }): readonly StoredEvent[] {

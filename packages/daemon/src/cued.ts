@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import { loggerConfig } from "libeam";
-import { loadConfig, VERSION } from "@cue/core";
+import { loadConfig, messagingClient, VERSION } from "@cue/core";
 import { claudeAdapter, codexAdapter } from "@cue/harness";
 import { startCued } from "./daemon.js";
+import { agentSocketPath } from "./messaging/socket.js";
 
 if (process.argv[2] === "--version" || process.argv[2] === "-v") {
   process.stdout.write(`${VERSION}\n`);
@@ -14,9 +15,12 @@ loggerConfig.level = level === "debug" || level === "info" || level === "error" 
 
 async function main(): Promise<void> {
   const config = loadConfig(configPath);
-  const cued = await startCued({ config, adapters: [claudeAdapter, codexAdapter] });
+  const socket = config.messaging.enabled && messagingClient(config) !== null ? agentSocketPath(config) : undefined;
+  const cued = await startCued({ config, adapters: [claudeAdapter, codexAdapter], ...(socket === undefined ? {} : { agentSocket: socket }) });
   const { port, bindAddress } = config.node;
   process.stderr.write(`cued: node ${cued.nodeId} up; clients use CUE_SEEDS=${config.node.advertiseAddress ?? bindAddress}:${port + 2}\n`);
+  if (socket !== undefined) process.stderr.write(`cued: agent messaging on ${socket}\n`);
+  else if (config.messaging.enabled) process.stderr.write("cued: agent messaging is off: clients are configured but messaging.client names none\n");
   if (Object.keys(config.clients).length === 0) {
     process.stderr.write("cued: warning: no clients configured, so anyone with CUE_COOKIE can call every verb (see `clients` in cue.yaml)\n");
   }

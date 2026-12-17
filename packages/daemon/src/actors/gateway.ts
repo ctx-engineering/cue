@@ -9,6 +9,7 @@ import type { JobRecordView } from "../types.js";
 import { nodeActor } from "./cluster.js";
 import { LeaseUnavailableError } from "./leases.js";
 import type { Scheduler, SchedulerStats, WaitReason } from "./scheduler.js";
+import { AckInputSchema, InboxQuerySchema, SendInputSchema, type MessagingService, type Principal } from "../messaging/service.js";
 
 export { GatewayError } from "../auth.js";
 
@@ -20,6 +21,7 @@ const ListQuerySchema = z.object({
 
 const LogsQuerySchema = z.object({ id: JobIdSchema, lines: z.number().int().positive().max(100_000).optional() });
 const EventsQuerySchema = z.object({ id: JobIdSchema, afterSeq: z.number().int().min(0).optional() });
+const SentQuerySchema = z.object({ limit: z.number().int().positive().max(1000).optional() });
 const AuditQuerySchema = z.object({ limit: z.number().int().positive().max(10_000).optional(), client: z.string().min(1).optional() });
 
 function parse<T extends z.ZodType>(schema: T, value: unknown, what: string): z.infer<T> {
@@ -42,7 +44,7 @@ export interface CancelReply {
 }
 
 /** Verbs whose successful calls are audited; reads are audited only when rejected. */
-const AUDITED: ReadonlySet<ClientVerb> = new Set(["submit", "cancel"]);
+const AUDITED: ReadonlySet<ClientVerb> = new Set(["submit", "cancel", "send"]);
 
 /**
  * The cluster-facing API, registered as `cue.gateway`. Every call (except
@@ -269,6 +271,27 @@ export const Gateway = createActor((_ctx, self, rt: Runtime, scheduler: ActorRef
     return rt.store.readAudit({ ...(q.limit === undefined ? {} : { limit: q.limit }), ...(client === undefined ? {} : { client }) });
   }
 
+  // ---- agent messaging, for remote clients (local sessions use the agent socket) ----
+
+  function messagingOn(): MessagingService {
+    if (rt.messaging === null) throw new GatewayError("agent messaging is off on this node");
+    return rt.messaging;
+  }
+
+  const remote = (caller: Caller): Principal => ({ caller, client: clientName(caller) });
+
+  function messagingSend(caller: Caller, input: unknown): unknown {
+    const op = parse(z.object({ op: z.enum(["send", "agents"]) }).passthrough(), input, "send request");
+    if (op.op === "agents") return messagingOn().agents(remote(caller));
+    return messagingOn().send(remote(caller), parse(SendInputSchema, input, "message"));
+  }
+
+  function messagingReceive(caller: Caller, input: unknown): unknown {
+    const op = parse(z.object({ op: z.enum(["inbox", "ack"]), agent: z.string().min(1) }).passthrough(), input, "receive request");
+    if (op.op === "inbox") return messagingOn().inbox(remote(caller), parse(InboxQuerySchema, input, "inbox query"));
+    return messagingOn().ack(remote(caller), parse(AckInputSchema, input, "ack request"));
+  }
+
   return self
     .onCall("ping", () => "pong" as const)
     .onCall("submit", (req: unknown) => serve("submit", req, (c, a) => submit(c, a[0]), (reply) => reply.id))
@@ -278,5 +301,8 @@ export const Gateway = createActor((_ctx, self, rt: Runtime, scheduler: ActorRef
     .onCall("logs", (req: unknown) => serve("logs", req, (c, a) => logs(c, a[0])))
     .onCall("events", (req: unknown) => serve("events", req, (c, a) => events(c, a[0])))
     .onCall("stats", (req: unknown) => serve("stats", req, () => clusterStats()))
-    .onCall("audit", (req: unknown) => serve("audit", req, (c, a) => readAudit(c, a[0])));
+    .onCall("audit", (req: unknown) => serve("audit", req, (c, a) => readAudit(c, a[0])))
+    .onCall("send", (req: unknown) => serve("send", req, (c, a) => messagingSend(c, a[0])))
+    .onCall("receive", (req: unknown) => serve("receive", req, (c, a) => messagingReceive(c, a[0])))
+    .onCall("sent", (req: unknown) => serve("sent", req, (c, a) => messagingOn().sent(remote(c), parse(SentQuerySchema, a[0] ?? {}, "sent query"))));
 });

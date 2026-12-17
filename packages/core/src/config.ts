@@ -61,8 +61,11 @@ const RuleSchema = z.object({
   use: z.array(z.string().min(1)).min(1),
 });
 
+/** An alias (`<client>/<name>`) or an alias prefix ending in `*`. */
+const AliasPatternSchema = z.string().regex(/^(\*|[a-z0-9][a-z0-9._-]{0,63}(\/([a-z0-9][a-z0-9._-]{0,63})?)?\*?)$/, "an alias or alias prefix ending in *");
+
 /** Gateway verbs a client may be granted. `ping` is always allowed and never audited. */
-export const CLIENT_VERBS = ["submit", "status", "list", "cancel", "logs", "events", "stats", "audit"] as const;
+export const CLIENT_VERBS = ["submit", "status", "list", "cancel", "logs", "events", "stats", "audit", "send", "receive", "sent"] as const;
 export type ClientVerb = (typeof CLIENT_VERBS)[number];
 
 const ClientSchema = z.object({
@@ -81,7 +84,38 @@ const ClientSchema = z.object({
   maxActive: z.number().int().positive().optional(),
   /** Upper bound for this client's `maxMinutes`, on top of `limits.maxMaxMinutes`. */
   maxMinutes: z.number().positive().optional(),
+  /**
+   * Agent messaging: aliases this client's agents may hold, and read the inbox of
+   * (`receive`). Exact aliases or prefixes ending in `*`. Default: `<client>/*`.
+   */
+  agents: z.array(AliasPatternSchema).min(1).optional(),
+  /** Aliases this client may `send` to. Omitted: any. */
+  sendTo: z.array(AliasPatternSchema).min(1).optional(),
 });
+
+/** Agent messaging between long-lived harness sessions hosted by `cued`. */
+const MessagingSchema = z
+  .object({
+    enabled: z.boolean().default(true),
+    /**
+     * The client that sessions on this host act as, through the local agent socket.
+     * Required when `clients` are configured; without clients it defaults to the node id.
+     */
+    client: z.string().min(1).optional(),
+    /** Local agent socket. Default `<dataDir>/agent.sock`. Mode 0600: only the daemon's OS user can use it. */
+    socket: z.string().min(1).optional(),
+    /** Largest message body, in bytes of UTF-8. */
+    maxBytes: z.number().int().positive().max(1_000_000).default(65_536),
+    /** How long a delivered message may go unacked before it is delivered again. */
+    redeliverAfterSec: z.number().positive().default(120),
+    /** Delivery attempts before an unacked message becomes `undeliverable`. */
+    maxDeliveries: z.number().int().positive().default(5),
+    /** How long a session may take to queue a delivered message before the attempt counts as failed. */
+    ackTimeoutSec: z.number().positive().default(10),
+    /** A released alias stays reserved for its agent this long before another agent may take it. */
+    aliasReserveDays: z.number().nonnegative().default(30),
+  })
+  .prefault({});
 
 /** When a notifier fires: any terminal status, one status, or a finished job with flags. */
 export const NOTIFY_ON = ["terminal", ...TERMINAL_STATUSES, "flagged"] as const;
@@ -155,7 +189,8 @@ export const CueConfigSchema = z.object({
       }),
     ])
     .default({ kind: "process-group" }),
-  pools: z.array(PoolSchema).min(1),
+  /** May be empty on a node that only hosts agent sessions. */
+  pools: z.array(PoolSchema),
   lanes: z.record(z.string(), z.object({ concurrency: z.number().int().positive(), enabled: z.boolean().default(true) })).default({}),
   routing: z.array(RuleSchema).default([]),
   hooks: z
@@ -186,6 +221,7 @@ export const CueConfigSchema = z.object({
       onDenial: z.enum(["flag", "block"]).default("flag"),
     })
     .prefault({}),
+  messaging: MessagingSchema,
 });
 
 export type CueConfig = z.infer<typeof CueConfigSchema>;
@@ -195,6 +231,18 @@ export type HookConfig = CueConfig["hooks"]["preRun"][number];
 export type RuleConfig = CueConfig["routing"][number];
 export type NotifierConfig = CueConfig["notify"][number];
 export type ClientConfig = CueConfig["clients"][string];
+export type MessagingConfig = CueConfig["messaging"];
+
+/**
+ * The client this node's local agent sessions act as: `messaging.client`, or the
+ * node id when no clients are configured. `null` when messaging is off, or when
+ * clients are configured and none is named.
+ */
+export function messagingClient(config: Pick<CueConfig, "node" | "clients" | "messaging">): string | null {
+  if (!config.messaging.enabled) return null;
+  if (config.messaging.client !== undefined) return config.messaging.client;
+  return Object.keys(config.clients).length === 0 ? config.node.id : null;
+}
 
 export function poolKey(pool: Pick<PoolConfig, "harness" | "account">): string {
   return `${pool.harness}:${pool.account}`;
@@ -232,6 +280,10 @@ export function parseConfig(input: unknown): CueConfig {
     if (client.defaultLane !== undefined && client.lanes !== undefined && !client.lanes.includes(client.defaultLane)) {
       throw new Error(`client ${name}: defaultLane ${client.defaultLane} is not in its lanes`);
     }
+  }
+  const mc = config.messaging.client;
+  if (mc !== undefined && Object.keys(config.clients).length > 0 && config.clients[mc] === undefined) {
+    throw new Error(`messaging.client ${mc} is not a configured client`);
   }
   return config;
 }

@@ -4,6 +4,7 @@ import { poolKey, poolNode, type CueConfig, type JobId, type PoolConfig } from "
 import type { HarnessAdapter } from "@cue/harness";
 import type { HistoryStore, LeaseStore } from "@cue/store";
 import type { Peers } from "./actors/cluster.js";
+import type { MessagingService } from "./messaging/service.js";
 import type { HookRunner } from "./hooks.js";
 import type { Notify } from "./notify.js";
 import type { ProcessController } from "./process.js";
@@ -33,6 +34,8 @@ export interface Runtime {
   /** Grace between SIGTERM and SIGKILL when stopping a harness. */
   readonly killGraceMs: number;
   readonly now: () => number;
+  /** Agent messaging; `null` when it is off or has no client to act as. */
+  readonly messaging: MessagingService | null;
 }
 
 /** The pools `config.node.id` runs, by pool key. */
