@@ -1,13 +1,14 @@
 // M5 phase 2: several daemons sharing one queue. A hub (the lease authority) and two runners,
 // each with its own pool, all in this process on localhost ports.
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { isTerminal, parseConfig, type CueConfigInput, type JobId } from "@cue/core";
+import { isTerminal, JobSpecSchema, parseConfig, parseJobId, type CueConfigInput, type JobId } from "@cue/core";
 import { claudeAdapter } from "@cue/harness";
-import { startCued, type Cued, type JobRecordView } from "@cue/daemon";
+import { LeaseUnavailableError, startCued, type Cued, type JobRecordView } from "@cue/daemon";
+import { openSqliteStore, type LeaseStore } from "@cue/store";
 
 const FAKE = fileURLToPath(new URL("./fixtures/fake-harness.mjs", import.meta.url));
 const COOKIE = "multihost-cookie-0123456789";
@@ -35,7 +36,7 @@ describe("several daemons sharing one queue (M5 phase 2)", () => {
     parseConfig({
       dataDir: join(dir, id),
       node: { id, port: base + 3 * ["hub", "runner-a", "runner-b"].indexOf(id), gossipIntervalMs: 100 },
-      cluster: { hub: "hub", peers, syncIntervalMs: 100, leaseTimeoutMs: 1500 },
+      cluster: { hub: "hub", peers, syncIntervalMs: 100, leaseTimeoutMs: 1000 },
       limits: { tickMs: 50, leaseTtlSec: 3 },
       pools: [
         { harness: "claude", account: "h", node: "hub", bin: [process.execPath, FAKE] },
@@ -46,12 +47,19 @@ describe("several daemons sharing one queue (M5 phase 2)", () => {
         { name: "to-h", match: { labels: ["h"] }, use: ["claude:h"] },
         { name: "to-a", match: { labels: ["a"] }, use: ["claude:a"] },
         { name: "to-b", match: { labels: ["b"] }, use: ["claude:b"] },
+        { name: "a-then-b", match: { labels: ["ab"] }, use: ["claude:a", "claude:b"] },
       ],
       ...over,
     });
 
-  const start = async (id: string, peers: readonly string[]) => {
-    const cued = await startCued({ config: config(id, peers), adapters: [claudeAdapter], network: { kind: "distributed", cookie: COOKIE }, killGraceMs: 300 });
+  const start = async (id: string, peers: readonly string[], wrapLeases?: (leases: LeaseStore) => LeaseStore) => {
+    const cued = await startCued({
+      config: config(id, peers),
+      adapters: [claudeAdapter],
+      network: { kind: "distributed", cookie: COOKIE },
+      killGraceMs: 300,
+      ...(wrapLeases ? { wrapLeases } : {}),
+    });
     nodes.push(cued);
     return cued;
   };
@@ -116,6 +124,54 @@ describe("several daemons sharing one queue (M5 phase 2)", () => {
     const stats = await b.gateway.stats();
     expect(stats.unreachable).toBeUndefined();
   }, 60_000);
+
+  it("passes over a preferred pool whose node is down", async () => {
+    const hub = await start("hub", []);
+    const b = await start("runner-b", [hubSeed()]);
+    // claude:a looks free in the replicated state, but runner-a never joined.
+    const submit = () => hub.gateway.submit({ prompt: "say from-b", requester: "tester", labels: ["ab"] });
+    await waitFor(() => (b.system.cluster.getMembers().includes("hub") ? true : undefined), 10_000, "runner-b joined");
+    const { id } = await submit();
+    const rec = await settled(hub, id);
+    expect(rec).toMatchObject({ status: "succeeded", node: "runner-b", pool: "claude:b", attempt: 1 });
+  }, 30_000);
+
+  it("a restarted hub waits one lease TTL before reclaiming", async () => {
+    // runner-a held a lease the hub granted before it went down, already past its expiry.
+    mkdirSync(join(dir, "hub"), { recursive: true });
+    const store = openSqliteStore(join(dir, "hub", "cue.db"), { origin: "hub" });
+    const { id } = store.insertJob({ id: parseJobId("job-20261217-0000aa"), spec: JobSpecSchema.parse({ prompt: "say x", requester: "tester", labels: ["a"] }), candidates: ["claude:a"] });
+    expect(store.leaseNext({ pool: "claude:a", owner: "runner-a", ttlMs: 1000, now: Date.now() - 10_000 })?.jobId).toBe(id);
+    store.close();
+
+    const startedAt = Date.now();
+    const hub = await start("hub", []);
+    await new Promise((r) => setTimeout(r, 1500));
+    expect((await hub.gateway.status(id))?.status).toBe("leased");
+    await waitFor(async () => ((await hub.gateway.status(id))?.status === "queued" ? true : undefined), 5000, "reclaim");
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(3000);
+    expect((await hub.gateway.events({ id })).map((e) => e.type)).toContain("lease-expired");
+  }, 30_000);
+
+  it("a runner that can't renew stops its job before the hub can reclaim it", async () => {
+    const hub = await start("hub", []);
+    // Every renewal from runner-a fails, as if the hub were cut off right after the lease.
+    const a = await start("runner-a", [hubSeed()], (inner) => ({
+      ...inner,
+      renewLease: () => Promise.reject(new LeaseUnavailableError("simulated partition")),
+    }));
+    const submit = () => a.gateway.submit({ prompt: "sleep 30; say late", requester: "tester", labels: ["a"] });
+    const { id } = await waitFor(() => submit().catch(() => undefined), 10_000, "hub reachable");
+    const at = (type: string, events: readonly { type: string; at: string }[]) => events.find((e) => e.type === type)?.at;
+    const [lost, expired] = await waitFor(async () => {
+      const events = await hub.gateway.events({ id });
+      const pair = [at("lease-lost", events), at("lease-expired", events)];
+      return pair.every((x) => x !== undefined) ? pair : undefined;
+    }, 15_000, "lease-lost and lease-expired on the hub");
+    // Both clocks are this process's, so they compare here. The runner stops a fence margin
+    // (lease timeout 1000 ms + two 50 ms ticks) ahead of the hub's expiry, not merely first.
+    expect(Date.parse(expired ?? "") - Date.parse(lost ?? "")).toBeGreaterThanOrEqual(500);
+  }, 30_000);
 
   it("cancels a job running on one runner through another node's gateway", async () => {
     const hub = await start("hub", []);

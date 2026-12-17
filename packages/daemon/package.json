@@ -20,7 +20,7 @@
     "@cue/store": "0.0.0",
     "@cue/harness": "0.0.0",
     "@cue/router": "0.0.0",
-    "libeam": "0.5.4"
+    "libeam": "0.5.5"
   },
   "bin": {
     "cued": "./dist/cued.js"

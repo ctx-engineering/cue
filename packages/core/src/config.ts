@@ -210,11 +210,25 @@ export function hubNode(config: Pick<CueConfig, "node" | "cluster">): string {
   return config.cluster?.hub ?? config.node.id;
 }
 
+/**
+ * How long before its lease could expire a runner that can't renew stops its harness:
+ * one lease call's timeout (a renewal may block that long) plus two ticks. Zero without
+ * a cluster, where every lease call is local.
+ */
+export function fenceMargin(config: Pick<CueConfig, "cluster" | "limits">): number {
+  return config.cluster === undefined ? 0 : config.cluster.leaseTimeoutMs + 2 * config.limits.tickMs;
+}
+
 export function parseConfig(input: unknown): CueConfig {
   const config = CueConfigSchema.parse(input);
   const keys = config.pools.map(poolKey);
   const dup = keys.find((k, i) => keys.indexOf(k) !== i);
   if (dup) throw new Error(`duplicate pool ${dup}`);
+  if (config.cluster !== undefined && fenceMargin(config) > (config.limits.leaseTtlSec * 1000) / 2) {
+    throw new Error(
+      `cluster.leaseTimeoutMs plus two ticks (${fenceMargin(config)} ms) must be at most half of limits.leaseTtlSec (${config.limits.leaseTtlSec} s), so a runner cut off from the hub stops its job before the lease expires`,
+    );
+  }
   if (config.cluster === undefined) {
     const remote = config.pools.find((p) => poolNode(config, p) !== config.node.id);
     if (remote) throw new Error(`pool ${poolKey(remote)} runs on node ${remote.node ?? ""}, but no cluster is configured`);

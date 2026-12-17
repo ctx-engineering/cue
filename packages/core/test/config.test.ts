@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { generateClientKey, hubNode, isTerminal, newJobId, parseConfig, poolKey, poolNode, JobSpecSchema } from "@cue/core";
+import { fenceMargin, generateClientKey, hubNode, isTerminal, newJobId, parseConfig, poolKey, poolNode, JobSpecSchema } from "@cue/core";
 
 describe("core", () => {
   it("parses a minimal cue.yaml with defaults", () => {
@@ -18,6 +18,10 @@ describe("core", () => {
     expect(hubNode(single)).toBe("mac");
     expect(single.pools.map((p) => poolNode(single, p))).toEqual(["mac"]);
     expect(() => parseConfig({ node: { id: "mac" }, pools: [{ harness: "claude", node: "n1" }] })).toThrow(/runs on node n1, but no cluster/);
+    // A runner must be able to stop its job before the hub can expire the lease.
+    expect(fenceMargin(single)).toBe(0);
+    expect(() => parseConfig({ node: { id: "mac" }, cluster: { hub: "n1", leaseTimeoutMs: 1000 }, limits: { leaseTtlSec: 2, tickMs: 50 }, pools: [{ harness: "claude" }] })).toThrow(/at most half of limits.leaseTtlSec/);
+    expect(fenceMargin(parseConfig({ node: { id: "mac" }, cluster: { hub: "n1" }, pools: [{ harness: "claude" }] }))).toBe(6000);
     const cluster = parseConfig({
       node: { id: "mac" },
       cluster: { hub: "n1", peers: ["n1:47102"] },

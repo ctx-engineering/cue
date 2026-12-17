@@ -39,7 +39,7 @@
     "access": "public"
   },
   "dependencies": {
-    "libeam": "0.5.4",
+    "libeam": "0.5.5",
     "yaml": "^2.8.1",
     "zod": "^4.1.12"
   },

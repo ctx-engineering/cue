@@ -1,7 +1,7 @@
 import { rmSync } from "node:fs";
 import { createActor, type ActorRef } from "libeam";
 import { z } from "zod";
-import { poolKey, TERMINAL_STATUSES, type HookConfig, type JobResult, type JobSpec, type PoolConfig, type TerminalStatus } from "@cue/core";
+import { fenceMargin, poolKey, TERMINAL_STATUSES, type HookConfig, type JobResult, type JobSpec, type PoolConfig, type TerminalStatus } from "@cue/core";
 import type { HarnessEvent } from "@cue/harness";
 import { StaleLeaseError, type Lease } from "@cue/store";
 import { LeaseUnavailableError } from "./leases.js";
@@ -91,16 +91,26 @@ export function maxRunMs(spec: JobSpec, limits: Runtime["config"]["limits"]): nu
  * off the mailbox and reports back with a cast, so ticks keep renewing the
  * lease and noticing cancel requests.
  */
-export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, pool: PoolConfig, scheduler: ActorRef) => {
+export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, pool: PoolConfig, scheduler: ActorRef, requestedAt: number) => {
   let lease = initial;
   const id = initial.jobId;
   const key = poolKey(pool);
   const paths = jobPaths(rt.config.dataDir, id);
   const adapter = rt.adapters.get(pool.harness);
   const ttlMs = rt.config.limits.leaseTtlSec * 1000;
-  // When the lease was last granted or renewed, by this node's clock: the hub stamps
-  // `expiresAt` with its own clock, so the two are never compared.
-  let renewedAt = rt.now();
+  // When the request that last granted or renewed the lease was sent, by this node's clock:
+  // the hub stamps `expiresAt` with its own clock, so the two are never compared. The hub
+  // handled the request after it was sent, so its expiry is at least a TTL after this.
+  let renewedAt = requestedAt;
+  // A runner that can't renew stops its harness this long before the hub could expire the
+  // lease: a renewal call blocks for up to the lease timeout, and a tick or two may be queued.
+  const fenceMs = rt.hub === rt.owner ? ttlMs : ttlMs - fenceMargin(rt.config);
+  const overdue = () => rt.now() - renewedAt >= fenceMs;
+  function selfFence(): void {
+    if (st.handle) rt.processes.kill(st.handle, "SIGKILL");
+    event("lease-lost", { owner: lease.owner, fence: lease.fence, reason: "not renewed within the lease TTL" });
+    stop("lease-lost");
+  }
   const parsedRuntime = AttemptSchema.safeParse(rt.store.getRuntime(id));
   let st: Attempt = parsedRuntime.success ? parsedRuntime.data : freshAttempt();
   let tail: LineTail | null = null;
@@ -142,11 +152,7 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
           unreachableSince = rt.now();
           event("lease-unavailable", { message: err.message });
         }
-        if (rt.now() - renewedAt >= ttlMs) {
-          if (st.handle) rt.processes.kill(st.handle, "SIGKILL");
-          event("lease-lost", { owner: lease.owner, fence: lease.fence, reason: "not renewed within the lease TTL" });
-          stop("lease-lost");
-        }
+        if (overdue()) selfFence();
         return;
       }
       if (err instanceof StaleLeaseError) {
@@ -498,10 +504,17 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
     // A renewal that can't reach the hub doesn't stop this tick from tailing output and
     // enforcing cancel and timeout; it is reported (through guard) at the end.
     let unreachable: LeaseUnavailableError | null = null;
+    // On a runner, a tick that comes too late (the process was stopped, or the event loop
+    // stalled) may already be past the point where the hub can reclaim the job.
+    if (rt.hub !== rt.owner && overdue()) {
+      selfFence();
+      return;
+    }
     if (rt.now() - renewedAt >= ttlMs / 2 || unreachableSince !== null) {
       try {
-        lease = await rt.leases.renewLease({ lease, ttlMs, now: rt.now() });
-        renewedAt = rt.now();
+        const sentAt = rt.now();
+        lease = await rt.leases.renewLease({ lease, ttlMs, now: sentAt });
+        renewedAt = sentAt;
         unreachableSince = null;
       } catch (err) {
         if (!(err instanceof LeaseUnavailableError)) throw err;
