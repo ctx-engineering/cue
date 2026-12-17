@@ -180,6 +180,8 @@ export interface Store {
   spendSince(input: { pool: string; since: number }): number;
   /** Leased or running jobs per lane (jobs without a lane are not counted). */
   activeLaneCounts(): Readonly<Record<string, number>>;
+  /** Leased or running jobs per pool. */
+  activePoolCounts(): Readonly<Record<string, number>>;
   /** Persisted rate-limit pauses: pool key to epoch ms. */
   poolPauses(): Readonly<Record<string, number>>;
   /** Records (or with `null` clears) a pool's pause so it survives a restart. */
@@ -232,9 +234,19 @@ export interface Store {
   /** Highest seq held per origin. */
   historyVector(): Readonly<Record<string, number>>;
   /**
-   * Applies rows written by other stores: each row not yet held is recorded and
-   * projected into its table. Rows already held are skipped, so applying is
-   * idempotent. Returns how many rows were new.
+   * Rows this store holds that a peer with `vector` lacks: for every origin, the
+   * rows after `vector[origin]` (all of them for origins missing from it), at most
+   * `limit` per origin, ordered by origin then seq.
+   */
+  historyAfter(vector: Readonly<Record<string, number>>, limit?: number): readonly HistoryRow[];
+  /**
+   * Applies rows written by other stores, in seq order per origin. A row is
+   * recorded and projected only when it is the next one for its origin, so the
+   * vector never skips a gap: rows already held, rows past a gap and this store's
+   * own rows are ignored. An event whose job isn't held yet stops its origin
+   * until the job's row arrives (from the lease authority's origin), so applying
+   * the same rows again later completes them. Idempotent; returns how many rows
+   * were new.
    */
   applyHistory(rows: readonly HistoryRow[]): number;
   close(): void;
@@ -611,9 +623,9 @@ class SqliteStore implements Store {
   }
 
   /** Appends one of this store's own history rows; call inside the transaction that made the change. */
-  private append(kind: HistoryKind, jobId: string | null, data: string): void {
+  private append(kind: HistoryKind, jobId: string | null, data: string, at: string = this.iso()): void {
     const row = CountRowSchema.parse(this.db.prepare("SELECT COALESCE(MAX(seq), 0) AS n FROM history WHERE origin = ?").get(this.origin));
-    this.run("INSERT INTO history (origin, seq, at, kind, job_id, data) VALUES (?, ?, ?, ?, ?, ?)", this.origin, row.n + 1, this.iso(), kind, jobId, data);
+    this.run("INSERT INTO history (origin, seq, at, kind, job_id, data) VALUES (?, ?, ?, ?, ?, ?)", this.origin, row.n + 1, at, kind, jobId, data);
   }
 
   /** Records the job's current replicated state in the history. */
@@ -681,7 +693,7 @@ class SqliteStore implements Store {
         .prepare(`INSERT INTO audit (at, client, method, ok, reason, job_id) VALUES (?, ?, ?, ?, ?, ?) RETURNING *`)
         .get(this.iso(), input.client, input.method, input.ok ? 1 : 0, input.reason, input.jobId);
       const a = toAudit(AuditRowSchema.parse(row));
-      this.append("audit", a.jobId, JSON.stringify({ at: a.at, client: a.client, method: a.method, ok: a.ok, reason: a.reason, jobId: a.jobId }));
+      this.append("audit", a.jobId, JSON.stringify({ at: a.at, client: a.client, method: a.method, ok: a.ok, reason: a.reason, jobId: a.jobId }), a.at);
       return a;
     });
   }
@@ -788,6 +800,15 @@ class SqliteStore implements Store {
       )
       .all();
     for (const raw of rows) {
+      const row = LaneCountRowSchema.parse(raw);
+      out[row.lane] = row.n;
+    }
+    return out;
+  }
+
+  activePoolCounts(): Readonly<Record<string, number>> {
+    const out: Record<string, number> = {};
+    for (const raw of this.db.prepare(`SELECT pool AS lane, COUNT(*) AS n FROM jobs WHERE ${ACTIVE} AND pool IS NOT NULL GROUP BY pool`).all()) {
       const row = LaneCountRowSchema.parse(raw);
       out[row.lane] = row.n;
     }
@@ -977,8 +998,9 @@ class SqliteStore implements Store {
 
   appendEvent(input: { jobId: JobId; type: string; data: unknown }): StoredEvent {
     return tx(this.db, () => {
+      // One timestamp for the event and its history row, so replicas show the same time.
       const e = this.projectEvent(input.jobId, this.iso(), input.type, input.data);
-      this.append("event", e.jobId, JSON.stringify({ type: e.type, data: e.data }));
+      this.append("event", e.jobId, JSON.stringify({ type: e.type, data: e.data }), e.at);
       return e;
     });
   }
@@ -1011,22 +1033,57 @@ class SqliteStore implements Store {
     return out;
   }
 
+  historyAfter(vector: Readonly<Record<string, number>>, limit = 1000): readonly HistoryRow[] {
+    const max = Math.max(1, Math.trunc(limit));
+    const out: HistoryRow[] = [];
+    for (const origin of Object.keys(this.historyVector()).sort()) {
+      out.push(...this.readHistory({ origin, afterSeq: vector[origin] ?? 0, limit: max }));
+    }
+    return out;
+  }
+
   applyHistory(rows: readonly HistoryRow[]): number {
     return tx(this.db, () => {
+      const held: Record<string, number> = { ...this.historyVector() };
       let added = 0;
-      for (const row of rows) {
-        const inserted = this.run(
-          "INSERT OR IGNORE INTO history (origin, seq, at, kind, job_id, data) VALUES (?, ?, ?, ?, ?, ?)",
-          row.origin,
-          row.seq,
-          row.at,
-          row.kind,
-          row.jobId,
-          JSON.stringify(row.data ?? null),
-        );
-        if (inserted === 0) continue;
-        added++;
-        this.project(row);
+      // Several passes, so an event can follow its job row from another origin in the same batch.
+      const pending = [...rows].sort((a, b) => (a.origin === b.origin ? a.seq - b.seq : a.origin < b.origin ? -1 : 1));
+      for (let progress = true; progress && pending.length > 0; ) {
+        progress = false;
+        // Origins halted in this pass by an event whose job isn't held yet.
+        const stopped = new Set<string>();
+        for (let i = 0; i < pending.length; ) {
+          const row = pending[i];
+          if (row === undefined) break;
+          const next = (held[row.origin] ?? 0) + 1;
+          if (row.origin === this.origin || row.seq < next) {
+            pending.splice(i, 1);
+            continue;
+          }
+          if (stopped.has(row.origin) || row.seq > next) {
+            i++;
+            continue;
+          }
+          if (row.kind === "event" && row.jobId !== null && this.job(row.jobId) === undefined) {
+            stopped.add(row.origin);
+            i++;
+            continue;
+          }
+          this.run(
+            "INSERT INTO history (origin, seq, at, kind, job_id, data) VALUES (?, ?, ?, ?, ?, ?)",
+            row.origin,
+            row.seq,
+            row.at,
+            row.kind,
+            row.jobId,
+            JSON.stringify(row.data ?? null),
+          );
+          this.project(row);
+          held[row.origin] = row.seq;
+          pending.splice(i, 1);
+          added++;
+          progress = true;
+        }
       }
       return added;
     });
