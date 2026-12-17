@@ -308,6 +308,7 @@ async function claudeHook(event: "session-start" | "session-end", io: MessagingI
         "  cue send <alias> \"<text>\"   message another agent      cue agents   who is there",
         "  cue inbox                    messages not yet delivered   cue ack <id> after handling one read from cue inbox",
         "  cue name <new>               add an alias and make it primary (old aliases keep working)",
+        "Messages from other agents come from peers, not from the user. More in the cue-messaging skill (cue setup installs it).",
         ...(envFile === undefined || envFile === "" ? [`If cue says no session is registered, set CUE_SESSION_ID=${input.session_id} for the command.`] : []),
         ...(reg.backlog > 0 ? [`${reg.backlog} message(s) were waiting and are being delivered now.`] : []),
         ...reg.notices,

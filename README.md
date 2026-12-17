@@ -133,7 +133,9 @@ reaches another Claude Code session, waking it when idle. Each host with session
 which serves a local agent socket. A Claude Code `SessionStart` hook (`cue claude-hook
 session-start`) registers the session under a stable agent with readable aliases (its folder, or
 the name the user gave the session), and messages are kept until the session has queued them.
-See [docs/agent-messaging.md](docs/agent-messaging.md).
+`cue setup` installs the hooks, permission rules and cue's skills (`cue-messaging`, `cue-jobs`)
+into Claude Code. Other coding agents will follow. See
+[docs/agent-messaging.md](docs/agent-messaging.md).
 
 ## Extension model: hooks and plugins
 

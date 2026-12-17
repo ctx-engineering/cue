@@ -3,11 +3,13 @@ import { readFile, writeFile } from "node:fs/promises";
 import { createSigner, generateClientKey, parsePrivateKey, VERSION } from "@cue/core";
 import type { Signer } from "@cue/daemon/protocol";
 import { userInfo } from "node:os";
+import { resolve } from "node:path";
 import { loggerConfig } from "libeam";
 import { connect } from "./client.js";
 import { parseCommand, USAGE } from "./commands.js";
 import { runCommand } from "./run.js";
 import { MESSAGING_KINDS, runMessaging, type MessagingCommand } from "./messaging.js";
+import { runSetup } from "./setup/index.js";
 
 async function readInput(path: string | null): Promise<string> {
   if (path !== null) return readFile(path, "utf8");
@@ -68,6 +70,16 @@ async function main(): Promise<number> {
     return 0;
   }
   loggerConfig.level = process.env["CUE_LOG_LEVEL"] === "debug" ? "debug" : "none";
+  if (command.kind === "setup") {
+    const script = resolve(process.argv[1] ?? "cue");
+    return runSetup(command, {
+      out: (t) => process.stdout.write(t),
+      err: (t) => process.stderr.write(t),
+      env: process.env,
+      cwd: process.cwd(),
+      self: /\s/.test(script) ? JSON.stringify(script) : script,
+    });
+  }
   if (isMessaging(command)) {
     return runMessaging(command, {
       out: (t) => process.stdout.write(t),

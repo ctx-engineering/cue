@@ -62,16 +62,27 @@ still works.
      client: alice            # must be in clients:, with verbs including send, receive, sent
    ```
 
-2. Add the hooks to `~/.claude/settings.json` (or a project's `.claude/settings.json`):
+2. Install cue into Claude Code:
 
-   ```json
-   {
-     "hooks": {
-       "SessionStart": [{ "hooks": [{ "type": "command", "command": "cue claude-hook session-start" }] }],
-       "SessionEnd": [{ "hooks": [{ "type": "command", "command": "cue claude-hook session-end" }] }]
-     }
-   }
+   ```sh
+   npm i -g @ctx-engineering/cue      # agents call plain `cue`, so put it on PATH
+   cue setup                          # this machine: $CLAUDE_CONFIG_DIR or ~/.claude
+   cue setup --scope local            # or only this repo, not committed (.claude/settings.local.json)
+   cue setup --scope project          # or this repo for everyone (.claude/settings.json)
    ```
+
+   `cue setup` merges into the scope's settings without touching anything else:
+   - SessionStart and SessionEnd hooks that run `cue claude-hook`;
+   - allow rules for the messaging verbs (`cue send`, `inbox`, `ack`, `agents`, `name`, `sent`).
+     Job verbs such as `submit` and `cancel` still ask.
+
+   It also writes two skills, `cue-messaging` and `cue-jobs`, which agents load when they need
+   them.
+   - Run it again after upgrading cue to refresh the skills.
+   - `--dry-run` shows what it would change.
+   - `--remove` takes everything out again.
+   - It won't add the hooks to a second scope (sessions would register twice) unless you pass
+     `--force`.
 
 3. Start Claude Code. The session's first context says which agent it is and how to use
    `cue send`, `cue agents`, `cue inbox`, `cue ack` and `cue name`. The hook never fails a session:
@@ -91,6 +102,7 @@ them). It is handy for testing and for people who want to talk to agents.
 | `cue agents [--json]` | Agents, online or not, and their aliases. |
 | `cue sent [-n N] [--json]` | What you sent, with status and delivery attempts. |
 | `cue attach <name> [--ack]` | Receive in this terminal. |
+| `cue setup [--harness LIST] [--scope user\|project\|local] [--dry-run] [--remove] [--force]` | Install hooks, allow rules and skills. |
 | `cue claude-hook session-start\|session-end` | The Claude Code hooks. |
 
 Inside a registered session `CUE_SESSION_ID` is set (through `CLAUDE_ENV_FILE`), so `cue send`
