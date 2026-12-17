@@ -89,7 +89,7 @@ describe("libeam across two nodes (M5 phase 0)", () => {
   async function start(): Promise<{ a: System; probe: ActorRef; port: number }> {
     // Each node binds port, port+1 (pub) and port+2 (gossip); the peer takes the next three. Stay
     // below Linux's ephemeral range (32768+), where outgoing connections can already hold a port.
-    const port = 20000 + 6 * Math.floor(Math.random() * 2000);
+    const port = 20000 + 6 * Math.floor(Math.random() * 666); // 20000-23999: this file only, see cli/test/support.ts
     a = await createSystem({
       type: "distributed",
       nodeId: "hub",

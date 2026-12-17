@@ -73,7 +73,7 @@ describe("several daemons sharing one queue (M5 phase 2)", () => {
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "cue-multihost-"));
-    base = 20000 + 9 * Math.floor(Math.random() * 1300);
+    base = 24000 + 9 * Math.floor(Math.random() * 444); // 24000-27999: this file only, see cli/test/support.ts
   });
   afterEach(async () => {
     for (const n of nodes.reverse()) await n.shutdown();

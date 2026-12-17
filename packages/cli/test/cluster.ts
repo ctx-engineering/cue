@@ -36,7 +36,7 @@ export class Cluster {
   private readonly procs = new Map<NodeId, ChildProcess>();
   private readonly logs = new Map<NodeId, string>();
   /** Each daemon binds port, port+1 and port+2. Below Linux's ephemeral range (32768+). */
-  private readonly base = 20000 + 9 * Math.floor(Math.random() * 1300);
+  private readonly base = 28000 + 9 * Math.floor(Math.random() * 222); // 28000-29999: failures suite only, see support.ts startDaemon
 
   constructor(readonly dir: string) {}
 

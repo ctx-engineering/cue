@@ -45,7 +45,10 @@ export interface Daemon {
 /** Starts `cued` with one fake-harness pool plus `extraYaml` lines, in a fresh temp dir. */
 export async function startDaemon(prefix: string, extraYaml: (dir: string) => readonly string[] = () => []): Promise<Daemon> {
   const dir = mkdtempSync(join(tmpdir(), prefix));
-  const port = 30000 + 3 * Math.floor(Math.random() * 3000);
+  // Test files run in parallel, so each picks ports from its own range, all below Linux's
+  // ephemeral range (32768+): libeam-cluster 20000-23999, multihost 24000-27999, the failures
+  // suite (cluster.ts) 28000-29999, and daemons started here 30000-32699.
+  const port = 30000 + 3 * Math.floor(Math.random() * 900);
   const extra = extraYaml(dir);
   writeFileSync(
     join(dir, "cue.yaml"),
