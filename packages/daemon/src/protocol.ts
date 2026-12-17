@@ -11,6 +11,10 @@ import type { JobRecordView, SchedulerStats } from "./types.js";
  * loading the store or the actors.
  */
 
+// Agent messaging helpers for the CLI: they depend only on node built-ins and zod.
+export { AgentSocketUnavailable, connectAgentSocket, defaultAgentSocket, type AgentSocketClient, type PushedMessage } from "./messaging/client.js";
+export { readClaudeRegistry, userSessionName, CLAUDE_MIN_VERSION } from "./messaging/claude.js";
+
 /** Registered name of the hub's Gateway, the one older clients look up. */
 export const GATEWAY_NAME = "cue.gateway";
 

@@ -39,6 +39,8 @@ export const RegisterInputSchema = z.object({
   sessionName: z.string().min(1).max(200).optional(),
   /** The hook's `source` (startup, resume, clear, compact). */
   source: z.string().max(40).optional(),
+  /** The harness process; after `/clear` its live agent moves to the new session id. */
+  pid: z.number().int().positive().optional(),
 });
 export type RegisterInput = z.infer<typeof RegisterInputSchema>;
 
@@ -89,6 +91,7 @@ interface Session {
   readonly sink: SessionSink;
   /** The principal that registered the session, for renames it picks up later. */
   readonly principal: Principal;
+  readonly pid: number | null;
   /** The last user-given name seen, so each rename adds one alias. */
   userName: string | null;
   /** A delivery is in flight. */
@@ -171,6 +174,14 @@ export class MessagingService {
     if (p.client === null) throw new GatewayError("registering a session needs a client to act as (messaging.client)");
     const client = p.client;
     let agent = this.store.agentBySession(input.sessionId);
+    if (agent === null && input.source === "clear" && input.pid !== undefined) {
+      // Same process, new session id: the conversation was cleared, the agent stays.
+      const live = [...this.sessions.values()].find((s) => s.pid === input.pid);
+      if (live) {
+        this.store.setAgentSession({ id: live.agentId, sessionId: input.sessionId });
+        agent = this.store.getAgent(live.agentId);
+      }
+    }
     if (agent?.retiredAt) throw new GatewayError(`agent ${agent.id} for this session is retired`);
     if (agent === null) agent = this.store.createAgent({ client, sessionId: input.sessionId, node: this.node });
     else this.store.touchAgent(agent.id);
@@ -190,7 +201,7 @@ export class MessagingService {
 
     const previous = this.sessions.get(agent.id);
     if (previous && previous.sink !== sink) previous.sink.close();
-    this.sessions.set(agent.id, { sessionId: input.sessionId, agentId: agent.id, sink, principal: p, userName: input.sessionName ?? null, busy: false });
+    this.sessions.set(agent.id, { sessionId: input.sessionId, agentId: agent.id, sink, principal: p, pid: input.pid ?? null, userName: input.sessionName ?? null, busy: false });
     const backlog = this.store.unacked(agent.id).length;
     // A new session gets every unacked message now, not after the retry delay.
     for (const m of this.store.unacked(agent.id)) this.retryAt.delete(m.id);
@@ -450,6 +461,10 @@ export class MessagingService {
   }
 
   // ---- views ----
+
+  agentView(id: AgentId): AgentView {
+    return this.view(this.mustAgent(id));
+  }
 
   private mustAgent(id: AgentId): AgentRecord {
     const agent = this.store.getAgent(id);

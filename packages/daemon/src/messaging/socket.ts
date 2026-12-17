@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
 import { connect, createServer, type Server, type Socket } from "node:net";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
+import { defaultAgentSocket } from "./client.js";
 import { z } from "zod";
 import { messagingClient, type CueConfig } from "@cue/core";
 import type { HistoryStore, MessageRecord } from "@cue/store";
@@ -9,11 +9,6 @@ import { GatewayError, type Caller } from "../auth.js";
 import { errorMessage } from "../runtime.js";
 import { AckInputSchema, InboxQuerySchema, RegisterInputSchema, SendInputSchema, type MessagingService, type Principal } from "./service.js";
 import type { DeliveryOutcome, SessionSink } from "./sink.js";
-
-/** Where `cued` and `cue` meet locally unless `messaging.socket` / `CUE_AGENT_SOCKET` say otherwise. */
-export function defaultAgentSocket(): string {
-  return join(homedir(), ".cue", "agent.sock");
-}
 
 export function agentSocketPath(config: CueConfig): string {
   return config.messaging.socket ?? defaultAgentSocket();
@@ -121,7 +116,7 @@ export async function startAgentSocket(options: AgentSocketOptions): Promise<Age
         return { pong: true, client };
       case "register": {
         const input = RegisterInputSchema.extend({ sink: SinkSpecSchema }).parse(p);
-        return messaging.register(principal(undefined), input, options.sinks(input.sink));
+        return messaging.register(principal(undefined), { ...input, pid: input.pid ?? input.sink.pid }, options.sinks(input.sink));
       }
       case "attach": {
         // The connection itself is the sink: messages are pushed to it and acked with `ack`.
@@ -159,6 +154,11 @@ export async function startAgentSocket(options: AgentSocketOptions): Promise<Age
       }
       case "agents":
         return messaging.agents(principal(SessionRef.parse(p).session));
+      case "whoami": {
+        const pr = principal(z.object({ session: z.string().min(1) }).parse(p).session);
+        if (pr.agent === undefined) throw new GatewayError("session is not registered");
+        return messaging.agentView(pr.agent);
+      }
       case "sent": {
         const input = SessionRef.extend({ limit: z.number().int().positive().max(1000).optional() }).parse(p);
         return messaging.sent(principal(input.session), input);

@@ -1,8 +1,15 @@
 import { connect, type Socket } from "node:net";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { z } from "zod";
 
 const PushedSchema = z.object({ event: z.literal("message"), message: z.looseObject({ id: z.string() }), text: z.string() });
 const ReplySchema = z.object({ id: z.number(), ok: z.boolean(), result: z.unknown().optional(), error: z.string().optional() });
+
+/** Where `cued` and `cue` meet locally unless `messaging.socket` / `CUE_AGENT_SOCKET` say otherwise. */
+export function defaultAgentSocket(): string {
+  return join(homedir(), ".cue", "agent.sock");
+}
 
 /** A message pushed to an attached connection. */
 export type PushedMessage = z.infer<typeof PushedSchema>;

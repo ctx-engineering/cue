@@ -7,6 +7,7 @@ import { loggerConfig } from "libeam";
 import { connect } from "./client.js";
 import { parseCommand, USAGE } from "./commands.js";
 import { runCommand } from "./run.js";
+import { MESSAGING_KINDS, runMessaging, type MessagingCommand } from "./messaging.js";
 
 async function readInput(path: string | null): Promise<string> {
   if (path !== null) return readFile(path, "utf8");
@@ -30,6 +31,25 @@ async function signerFromEnv(): Promise<Signer | undefined> {
   return createSigner(client, key);
 }
 
+function isMessaging(command: ReturnType<typeof parseCommand>): command is MessagingCommand {
+  return MESSAGING_KINDS.has(command.kind);
+}
+
+/** Joins the cluster through CUE_SEEDS and finds a gateway. */
+async function connectGateway() {
+  const signer = await signerFromEnv();
+  const seeds = (process.env["CUE_SEEDS"] ?? "").split(",").map((s) => s.trim()).filter((s) => s !== "");
+  const address = process.env["CUE_CLIENT_ADDRESS"];
+  const timeoutMs = Number(process.env["CUE_CONNECT_TIMEOUT_MS"] ?? "");
+  return connect({
+    seeds,
+    cookie: process.env["CUE_COOKIE"] ?? "",
+    ...(signer ? { signer } : {}),
+    ...(address ? { address } : {}),
+    ...(Number.isFinite(timeoutMs) && timeoutMs > 0 ? { timeoutMs } : {}),
+  });
+}
+
 async function main(): Promise<number> {
   const command = parseCommand(process.argv.slice(2));
   if (command.kind === "version") {
@@ -47,18 +67,20 @@ async function main(): Promise<number> {
     process.stderr.write(`public key: ${publicKey}\n`);
     return 0;
   }
-  const signer = await signerFromEnv();
   loggerConfig.level = process.env["CUE_LOG_LEVEL"] === "debug" ? "debug" : "none";
-  const seeds = (process.env["CUE_SEEDS"] ?? "").split(",").map((s) => s.trim()).filter((s) => s !== "");
-  const address = process.env["CUE_CLIENT_ADDRESS"];
-  const timeoutMs = Number(process.env["CUE_CONNECT_TIMEOUT_MS"] ?? "");
-  const client = await connect({
-    seeds,
-    cookie: process.env["CUE_COOKIE"] ?? "",
-    ...(signer ? { signer } : {}),
-    ...(address ? { address } : {}),
-    ...(Number.isFinite(timeoutMs) && timeoutMs > 0 ? { timeoutMs } : {}),
-  });
+  if (isMessaging(command)) {
+    return runMessaging(command, {
+      out: (t) => process.stdout.write(t),
+      err: (t) => process.stderr.write(t),
+      stdin: () => readInput(null),
+      env: process.env,
+      gateway: async () => {
+        const c = await connectGateway();
+        return { gateway: c.gateway, close: () => c.close() };
+      },
+    });
+  }
+  const client = await connectGateway();
   try {
     return await runCommand(command, client.gateway, {
       out: (t) => process.stdout.write(t),

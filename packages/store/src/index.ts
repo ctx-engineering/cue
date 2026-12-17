@@ -285,6 +285,8 @@ export interface Store {
   createAgent(input: { client: string; sessionId: string | null; node: string }): AgentRecord;
   /** Records that the agent's session was seen now (register, resume). */
   touchAgent(id: AgentId): void;
+  /** Moves the agent to a new harness session id (Claude Code `/clear` keeps the process, not the id). */
+  setAgentSession(input: { id: AgentId; sessionId: string }): void;
   /** Agents that are not retired, oldest first. */
   listAgents(query?: { client?: string }): readonly AgentRecord[];
   /** An alias's row, released or not. */
@@ -1323,6 +1325,12 @@ class SqliteStore implements Store {
   touchAgent(id: AgentId): void {
     tx(this.db, () => {
       if (this.run("UPDATE agents SET last_seen = ? WHERE id = ?", this.iso(), id) > 0) this.recordAgent(id);
+    });
+  }
+
+  setAgentSession(input: { id: AgentId; sessionId: string }): void {
+    tx(this.db, () => {
+      if (this.run("UPDATE agents SET session_id = ?, last_seen = ? WHERE id = ?", input.sessionId, this.iso(), input.id) > 0) this.recordAgent(input.id);
     });
   }
 

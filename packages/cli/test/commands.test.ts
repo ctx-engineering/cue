@@ -12,6 +12,22 @@ describe("cli", () => {
     expect(parseCommand(["version"])).toEqual({ kind: "version" });
   });
 
+  it("parses the messaging verbs", () => {
+    expect(parseCommand(["send", "alice/rev", "hello", "there"])).toEqual({ kind: "send", to: "alice/rev", text: "hello there", replyTo: null });
+    expect(parseCommand(["send", "rev", "-", "--reply-to", "alice/lead"])).toEqual({ kind: "send", to: "rev", text: null, replyTo: "alice/lead" });
+    expect(parseCommand(["send"])).toEqual({ kind: "help" });
+    expect(parseCommand(["inbox", "--all", "--agent", "alice/rev", "--json"])).toEqual({ kind: "inbox", all: true, agent: "alice/rev", limit: 100, json: true });
+    expect(parseCommand(["ack", "msg-20261217-0a1b2c3d4e", "msg-20261217-0a1b2c3d4f"])).toEqual({ kind: "ack", ids: ["msg-20261217-0a1b2c3d4e", "msg-20261217-0a1b2c3d4f"], agent: null });
+    expect(parseCommand(["ack"])).toEqual({ kind: "help" });
+    expect(parseCommand(["name"])).toEqual({ kind: "name", name: null, release: null });
+    expect(parseCommand(["name", "lead", "--release", "old"])).toEqual({ kind: "name", name: "lead", release: "old" });
+    expect(parseCommand(["agents"])).toEqual({ kind: "agents", json: false });
+    expect(parseCommand(["sent", "-n", "5"])).toEqual({ kind: "sent", limit: 5, json: false });
+    expect(parseCommand(["attach", "bee", "--ack"])).toEqual({ kind: "attach", name: "bee", ack: true });
+    expect(parseCommand(["claude-hook", "session-start"])).toEqual({ kind: "claude-hook", event: "session-start" });
+    expect(parseCommand(["claude-hook", "nope"])).toEqual({ kind: "help" });
+  });
+
   it("describes why a queued job waits", () => {
     expect(describeWait({ kind: "pool", pool: "claude:a", blocker: "paused", until: Date.parse("2026-11-22T15:00:00Z") })).toBe(
       "pool claude:a paused after a rate limit until 2026-11-22T15:00:00.000Z",
