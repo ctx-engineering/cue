@@ -2,9 +2,12 @@ import { createActor, type ActorRef } from "libeam";
 import { budgetWindowStart, EMPTY_QUOTA, overBudget, recordRateLimit, recordStart, startBlocker, type QuotaState } from "@cue/router";
 import { poolKey, poolNode, type JobId } from "@cue/core";
 import type { JobRecord, Lease } from "@cue/store";
-import { errorMessage, type Runtime } from "../runtime.js";
+import { z } from "zod";
+import { errorMessage, jobPaths, type Runtime } from "../runtime.js";
 import { JobActor } from "./job.js";
 import { LeaseUnavailableError } from "./leases.js";
+
+const HandleSchema = z.object({ handle: z.object({ pgid: z.number(), unit: z.string().nullable() }) });
 
 interface Running {
   readonly pool: string;
@@ -84,6 +87,22 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
   let adoptPending = false;
   const bootedAt = rt.now();
 
+  /**
+   * Stops harnesses this node started for jobs it no longer holds: the job was
+   * reclaimed while this daemon was down, or its adoption was refused.
+   */
+  function sweepOrphans(): void {
+    for (const { jobId, runtime } of rt.store.unexitedRuntimes()) {
+      if (running.has(jobId)) continue;
+      const handle = HandleSchema.safeParse(runtime);
+      if (!handle.success) continue;
+      const { pgid, unit } = handle.data.handle;
+      if (rt.processes.status({ pgid, unit }, jobPaths(rt.config.dataDir, jobId).exitCode).kind !== "running") continue;
+      rt.processes.kill({ pgid, unit }, "SIGKILL");
+      rt.store.appendEvent({ jobId, type: "orphan-killed", data: { pgid, unit, node: rt.owner } });
+    }
+  }
+
   /** Re-attaches to jobs this node held before a restart. */
   async function adopt(): Promise<void> {
     adoptPending = false;
@@ -104,6 +123,8 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
         rt.store.appendEvent({ jobId: held.jobId, type: "error", data: { message: `adopt failed: ${errorMessage(err)}` } });
       }
     }
+    // Every job this node still holds is adopted by now; any other harness of ours is an orphan.
+    sweepOrphans();
   }
 
   function spentUsd(key: string, now: number): number | null {

@@ -2,8 +2,9 @@ import { join } from "node:path";
 import { createSystem, type System } from "libeam";
 import { hubNode, type CueConfig } from "@cue/core";
 import type { HarnessAdapter } from "@cue/harness";
-import { localLeaseStore, openSqliteStore, type LeaseStore } from "@cue/store";
-import { CUED_ROLE, FilesServer, HistoryServer, LEASES_NAME, nodeActor, Replicator, systemPeers } from "./actors/cluster.js";
+import { localLeaseStore, openSqliteStore, type LeaseStore, type Store } from "@cue/store";
+import { CUED_ROLE, FilesServer, HistoryServer, IdentityConflictError, LEASES_NAME, nodeActor, Replicator, systemPeers } from "./actors/cluster.js";
+import { lockDataDir } from "./lock.js";
 import { Gateway } from "./actors/gateway.js";
 import { LeaseAuthority, remoteLeaseStore } from "./actors/leases.js";
 import { Scheduler } from "./actors/scheduler.js";
@@ -59,13 +60,26 @@ export interface Cued {
   readonly system: System;
   /** Stops the actors and closes the store. Harness processes keep running. */
   shutdown(): Promise<void>;
+  /**
+   * Settles when the daemon stopped itself, after finding another daemon writing
+   * as this node (see {@link IdentityConflictError}); never settles otherwise.
+   */
+  readonly fatal: Promise<Error>;
 }
 
 export async function startCued(options: CuedOptions): Promise<Cued> {
   const { config } = options;
   ensureDir(config.dataDir);
+  // One daemon per data dir: a second one would write the same origin's history twice.
+  const unlock = lockDataDir(config.dataDir);
   const now = () => Date.now();
-  const store = openSqliteStore(join(config.dataDir, "cue.db"), { origin: config.node.id, now });
+  let store: Store;
+  try {
+    store = openSqliteStore(join(config.dataDir, "cue.db"), { origin: config.node.id, now });
+  } catch (err) {
+    unlock();
+    throw err;
+  }
   const hooks = options.hooks ?? createScriptHookRunner();
   const hub = hubNode(config);
   const isHub = hub === config.node.id;
@@ -110,6 +124,7 @@ export async function startCued(options: CuedOptions): Promise<Cued> {
     }
   } catch (err) {
     store.close();
+    unlock();
     throw err;
   }
 
@@ -139,28 +154,61 @@ export async function startCued(options: CuedOptions): Promise<Cued> {
   system.spawn(HistoryServer, { name: nodeActor.history(config.node.id), args: [store] });
   system.spawn(FilesServer, { name: nodeActor.files(config.node.id), args: [rt] });
   let poke = (): void => undefined;
-  const replicator = system.spawn(Replicator, { args: [rt, peers, () => poke()] });
+  let closed = false;
+  let reportFatal = (_err: Error): void => undefined;
+  const fatal = new Promise<Error>((resolve) => {
+    reportFatal = resolve;
+  });
+  const shutdown = async (): Promise<void> => {
+    if (closed) return;
+    closed = true;
+    await system.shutdown();
+    store.close();
+    unlock();
+  };
+  // Another daemon writing as this node: stop rather than let the two histories diverge.
+  // While booting, startCued itself reports the conflict (below) instead.
+  let booted = false;
+  const onConflict = (message: string): void => {
+    if (booted) void shutdown().finally(() => reportFatal(new IdentityConflictError(message)));
+  };
+  const replicator = system.spawn(Replicator, { args: [rt, peers, () => poke(), onConflict] });
   if (config.cluster !== undefined) {
-    // Catch up before scheduling, so adoption and the first lease see the current history.
-    await replicator.call("sync", config.cluster.leaseTimeoutMs).catch(() => 0);
+    // Catch up before scheduling, so adoption, the orphan sweep and the first lease see the
+    // current history. A runner keeps trying (bounded) until it has pulled from the hub once:
+    // gossip introduces the hub's node before its actor names arrive.
+    const until = now() + 2 * config.cluster.leaseTimeoutMs;
+    for (;;) {
+      await replicator.call("sync", 2 * config.cluster.leaseTimeoutMs).catch(() => 0);
+      if (isHub || now() >= until || (await replicator.call({ method: "pulledFrom", args: [hub] }).catch(() => false)) === true) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const conflict: unknown = await replicator.call("conflict").catch(() => null);
+    if (typeof conflict === "string") {
+      await shutdown();
+      throw new IdentityConflictError(conflict);
+    }
   }
   const scheduler = system.spawn(Scheduler, { name: nodeActor.scheduler(config.node.id), args: [rt] });
   poke = () => scheduler.cast("poke");
   const gateway = system.spawn(Gateway, { name: nodeActor.gateway(config.node.id), args: [rt, scheduler] });
   // The plain name, for clients that look up one gateway, belongs to the hub.
   if (isHub) system.spawn(Gateway, { name: GATEWAY_NAME, args: [rt, scheduler] });
+  // From here on a conflict stops the running daemon; one found by a sync tick since the
+  // check above stops it now.
+  booted = true;
+  const late: unknown = await replicator.call("conflict").catch(() => null);
+  if (typeof late === "string") {
+    await shutdown();
+    throw new IdentityConflictError(late);
+  }
 
-  let closed = false;
   return {
     nodeId: system.nodeId,
     gateway: gatewayClient(gateway),
     gatewayAs: (signer) => gatewayClient(gateway, { signer }),
     system,
-    async shutdown() {
-      if (closed) return;
-      closed = true;
-      await system.shutdown();
-      store.close();
-    },
+    shutdown,
+    fatal,
   };
 }

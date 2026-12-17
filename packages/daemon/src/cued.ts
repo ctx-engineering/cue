@@ -34,6 +34,10 @@ async function main(): Promise<void> {
       },
     );
   };
+  void cued.fatal.then((err) => {
+    process.stderr.write(`cued: stopped: ${err.message}\n`);
+    process.exit(1);
+  });
   process.on("SIGTERM", () => stop("SIGTERM"));
   process.on("SIGINT", () => stop("SIGINT"));
 }

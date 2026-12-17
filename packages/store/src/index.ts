@@ -220,6 +220,12 @@ export interface Store {
   setRuntime(input: { lease: Lease; runtime: unknown }): void;
   getRuntime(id: JobId): unknown;
   /**
+   * Jobs whose local runtime names a harness process that wasn't seen to exit:
+   * the ones a restarted node must either adopt or stop. Runtime is never
+   * replicated, so these are always this node's own processes.
+   */
+  unexitedRuntimes(): readonly { readonly jobId: JobId; readonly runtime: unknown }[];
+  /**
    * Atomically requeues every job whose lease expired before `now`, fencing
    * out the old holders, and returns the leases it revoked. Jobs flagged for
    * cancellation become `cancelled` instead.
@@ -972,6 +978,16 @@ class SqliteStore implements Store {
 
   getRuntime(id: JobId): unknown {
     return this.job(id)?.runtime ?? null;
+  }
+
+  unexitedRuntimes(): readonly { readonly jobId: JobId; readonly runtime: unknown }[] {
+    return this.db
+      .prepare(`SELECT id, runtime FROM jobs WHERE json_extract(runtime, '$.handle') IS NOT NULL AND json_extract(runtime, '$.exitCode') IS NULL`)
+      .all()
+      .map((raw) => {
+        const row = JobRowSchema.pick({ id: true, runtime: true }).parse(raw);
+        return { jobId: row.id, runtime: row.runtime };
+      });
   }
 
   reclaimExpired(now: number): readonly Lease[] {

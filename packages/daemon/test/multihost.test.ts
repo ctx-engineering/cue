@@ -29,13 +29,16 @@ const summary = (j: JobRecordView) => ({ id: j.id, status: j.status, node: j.nod
 describe("several daemons sharing one queue (M5 phase 2)", () => {
   let dir: string;
   let nodes: Cued[] = [];
+  /** Node ids started in this test, and when one last started again under the same id. */
+  let started = new Set<string>();
+  let rejoinedAt = 0;
   // Each daemon binds port, port+1 and port+2. Below Linux's ephemeral range (32768+).
   let base = 0;
 
-  const config = (id: string, peers: readonly string[], over: Partial<CueConfigInput> = {}) =>
+  const config = (id: string, peers: readonly string[], over: Partial<CueConfigInput> = {}, slot = ["hub", "runner-a", "runner-b"].indexOf(id)) =>
     parseConfig({
-      dataDir: join(dir, id),
-      node: { id, port: base + 3 * ["hub", "runner-a", "runner-b"].indexOf(id), gossipIntervalMs: 100 },
+      dataDir: join(dir, slot > 2 ? `${id}-${slot}` : id),
+      node: { id, port: base + 3 * slot, gossipIntervalMs: 100 },
       cluster: { hub: "hub", peers, syncIntervalMs: 100, leaseTimeoutMs: 1000 },
       limits: { tickMs: 50, leaseTtlSec: 3 },
       pools: [
@@ -52,9 +55,11 @@ describe("several daemons sharing one queue (M5 phase 2)", () => {
       ...over,
     });
 
-  const start = async (id: string, peers: readonly string[], wrapLeases?: (leases: LeaseStore) => LeaseStore) => {
+  const start = async (id: string, peers: readonly string[], wrapLeases?: (leases: LeaseStore) => LeaseStore, slot?: number) => {
+    if (started.has(id)) rejoinedAt = Date.now();
+    started.add(id);
     const cued = await startCued({
-      config: config(id, peers),
+      config: config(id, peers, {}, slot),
       adapters: [claudeAdapter],
       network: { kind: "distributed", cookie: COOKIE },
       killGraceMs: 300,
@@ -76,8 +81,14 @@ describe("several daemons sharing one queue (M5 phase 2)", () => {
     base = 20000 + 9 * Math.floor(Math.random() * 1300);
   });
   afterEach(async () => {
+    // libeam 0.5.5: peers of a node that rejoined under the same id re-send group members at
+    // 500 ms and 2 s, and those timers outlive shutdown (reported upstream). Let them run first.
+    const settle = rejoinedAt + 2200 - Date.now();
+    if (settle > 0) await new Promise((r) => setTimeout(r, settle));
     for (const n of nodes.reverse()) await n.shutdown();
     nodes = [];
+    started = new Set();
+    rejoinedAt = 0;
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -183,6 +194,68 @@ describe("several daemons sharing one queue (M5 phase 2)", () => {
     // (lease timeout 1000 ms + two 50 ms ticks) ahead of the hub's expiry, not merely first.
     expect(Date.parse(expired ?? "") - Date.parse(lost ?? "")).toBeGreaterThanOrEqual(500);
   }, 30_000);
+
+  it("refuses to start a runner whose data dir was lost, or a second daemon with a node id in use", async () => {
+    const hub = await start("hub", []);
+    const a = await start("runner-a", [hubSeed()]);
+    const submit = () => a.gateway.submit({ prompt: "say hi", requester: "tester", labels: ["a"] });
+    const { id } = await waitFor(() => submit().catch(() => undefined), 10_000, "hub reachable");
+    await settled(hub, id);
+    // The hub must hold runner-a's own rows (its events) before the check can see them.
+    await waitFor(async () => ((await hub.gateway.events({ id })).some((e) => e.type === "finished") ? true : undefined), 10_000, "runner-a's events on the hub");
+
+    // Same node id, its own data dir and port, while runner-a runs.
+    await expect(start("runner-a", [hubSeed()], undefined, 3)).rejects.toThrow(/another daemon uses this node id, or this data dir was lost/);
+
+    // runner-a again, from an empty data dir.
+    nodes = nodes.filter((n) => n !== a);
+    await a.shutdown();
+    rmSync(join(dir, "runner-a"), { recursive: true, force: true });
+    await expect(start("runner-a", [hubSeed()])).rejects.toThrow(/another daemon uses this node id, or this data dir was lost/);
+  }, 30_000);
+
+  it("a hub restarted from a lost data dir stops once a runner shows it its own history", async () => {
+    const hub = await start("hub", []);
+    const a = await start("runner-a", [hubSeed()]);
+    const submit = () => a.gateway.submit({ prompt: "say hi", requester: "tester", labels: ["a"] });
+    const { id } = await waitFor(() => submit().catch(() => undefined), 10_000, "hub reachable");
+    await settled(a, id);
+
+    nodes = nodes.filter((n) => n !== hub);
+    await hub.shutdown();
+    rmSync(join(dir, "hub"), { recursive: true, force: true });
+    // The hub has no seeds; runner-a finds it again through its own seed. Either the boot
+    // sync or a later one sees the conflict.
+    const err = await start("hub", []).then(
+      (fresh) => fresh.fatal,
+      (e: unknown) => e,
+    );
+    expect(String(err)).toMatch(/node hub holds history up to seq 0, but runner-a has its seq/);
+  }, 30_000);
+
+  it("a restarted runner stops its harness for a job reclaimed while it was down, then runs the job again", async () => {
+    const hub = await start("hub", []);
+    const a = await start("runner-a", [hubSeed()]);
+    const submit = () => a.gateway.submit({ prompt: "sleep 12; say first", requester: "tester", labels: ["a"] });
+    const { id } = await waitFor(() => submit().catch(() => undefined), 10_000, "hub reachable");
+    const pgid = await waitFor(async () => {
+      const started = (await a.gateway.events({ id })).find((e) => e.type === "started");
+      const data: unknown = started?.data;
+      return typeof data === "object" && data !== null && "pgid" in data && typeof data.pgid === "number" ? data.pgid : undefined;
+    }, 10_000, "started");
+
+    // The daemon goes down; its harness keeps running (as after a crash of cued alone).
+    nodes = nodes.filter((n) => n !== a);
+    await a.shutdown();
+    await waitFor(async () => ((await hub.gateway.status(id))?.status === "queued" ? true : undefined), 10_000, "reclaim on the hub");
+    expect(() => process.kill(-pgid, 0)).not.toThrow();
+
+    const back = await start("runner-a", [hubSeed()]);
+    await waitFor(async () => ((await back.gateway.events({ id })).some((e) => e.type === "orphan-killed") ? true : undefined), 10_000, "orphan-killed");
+    expect(() => process.kill(-pgid, 0)).toThrow();
+    const rec = await settled(back, id);
+    expect(rec).toMatchObject({ status: "succeeded", node: "runner-a", attempt: 2 });
+  }, 60_000);
 
   it("cancels a job running on one runner through another node's gateway", async () => {
     const hub = await start("hub", []);

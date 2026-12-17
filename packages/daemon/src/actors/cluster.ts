@@ -37,6 +37,11 @@ export function systemPeers(system: System): Peers {
 
 const PULL_LIMIT = 1000;
 
+/** This node's own history is ahead somewhere else: its identity is not unique, or its store is not its latest. */
+export class IdentityConflictError extends Error {
+  override readonly name = "IdentityConflictError";
+}
+
 /**
  * Serves this node's copy of the history to peers (`cue.history:<node>`). Its
  * handler reads the local store and never calls out, so two nodes pulling
@@ -62,7 +67,12 @@ export const FilesServer = createActor((_ctx, self, rt: Runtime) =>
  * A node that was away catches up the same way. After new rows it pokes the
  * local scheduler, which may now have work for its pools.
  */
-export const Replicator = createActor((_ctx, self, rt: Runtime, peers: Peers, onApplied: () => void) => {
+export const Replicator = createActor((_ctx, self, rt: Runtime, peers: Peers, onApplied: () => void, onConflict: (message: string) => void) => {
+  /** Set once a peer turns out to hold history of this node's own origin that this store lacks. */
+  let conflict: string | null = null;
+  /** Peers this node has pulled from at least once (whose rows it has seen). */
+  const pulled = new Set<string>();
+
   /** Pulls from one peer until it has nothing new. Returns the rows applied. */
   async function pullFrom(node: string): Promise<number> {
     const ref = await peers.lookup(nodeActor.history(node));
@@ -71,7 +81,17 @@ export const Replicator = createActor((_ctx, self, rt: Runtime, peers: Peers, on
     for (let round = 0; round < 100; round++) {
       const rows: unknown = await ref.call({ method: "pull", args: [rt.store.historyVector(), PULL_LIMIT] }, rt.config.cluster?.leaseTimeoutMs ?? 5000);
       const batch = z.array(z.custom<HistoryRow>((v) => typeof v === "object" && v !== null)).parse(rows);
+      // Only this node writes rows of its origin, so a peer can't be ahead of it there, unless
+      // another daemon runs under this node id or this node's store was lost or restored.
+      const own = rt.store.historyVector()[rt.store.origin] ?? 0;
+      const ahead = batch.find((r) => r.origin === rt.store.origin && r.seq > own);
+      if (ahead !== undefined) {
+        throw new IdentityConflictError(
+          `node ${rt.store.origin} holds history up to seq ${own}, but ${node} has its seq ${ahead.seq}: another daemon uses this node id, or this data dir was lost or restored from a backup (give this daemon a new node.id, or stop the other one)`,
+        );
+      }
       const applied = rt.store.applyHistory(batch);
+      pulled.add(node);
       total += applied;
       if (applied === 0 || batch.length < PULL_LIMIT) break;
     }
@@ -79,11 +99,17 @@ export const Replicator = createActor((_ctx, self, rt: Runtime, peers: Peers, on
   }
 
   async function sync(): Promise<number> {
+    if (conflict !== null) return 0;
     let total = 0;
     for (const node of peers.others()) {
       try {
         total += await pullFrom(node);
       } catch (err) {
+        if (err instanceof IdentityConflictError) {
+          conflict = err.message;
+          onConflict(err.message);
+          return total;
+        }
         // A peer that is down or slow is retried on the next tick.
         lastError = `${node}: ${errorMessage(err)}`;
       }
@@ -99,5 +125,7 @@ export const Replicator = createActor((_ctx, self, rt: Runtime, peers: Peers, on
       await sync();
     })
     .onCall("sync", () => sync())
+    .onCall("conflict", () => conflict)
+    .onCall("pulledFrom", (node: unknown) => typeof node === "string" && pulled.has(node))
     .onCall("lastError", () => lastError);
 });

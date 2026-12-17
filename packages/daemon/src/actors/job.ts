@@ -206,6 +206,12 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
     const s = spec();
     const rec = rt.store.getJob(id);
     await rt.leases.setPhase({ lease, phase: "prepare" });
+    // A harness from an earlier attempt on this node that is still running lost its lease
+    // (this node holds the job again under a newer fence): stop it before starting another.
+    if (st.handle && rt.processes.status(st.handle, paths.exitCode).kind === "running") {
+      rt.processes.kill(st.handle, "SIGKILL");
+      event("orphan-killed", { pgid: st.handle.pgid, unit: st.handle.unit, node: rt.owner });
+    }
     st = freshAttempt();
     ensureDir(paths.dir);
     writeJson(paths.jobJson, { id, attempt: rec?.attempt ?? null, pool: key, spec: s });
