@@ -66,7 +66,8 @@ describe("cue agent messaging against a real cued", () => {
   });
 
   it("delivers to an attached session and keeps unacked messages in the inbox", async () => {
-    expect(daemon.log()).toMatch(/agent messaging on .*agent\.sock/);
+    // The socket is announced just after "up;", so wait for it rather than race it.
+    await waitFor(() => (/agent messaging on .*agent\.sock/.test(daemon.log()) ? true : undefined), 10_000, "agent socket");
     const attach = spawn(process.execPath, [CUE, "attach", "bee"], { env });
     children.push(attach);
     let out = "";
