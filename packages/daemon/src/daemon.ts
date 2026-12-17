@@ -150,8 +150,8 @@ export async function startCued(options: CuedOptions): Promise<Cued> {
     now,
   };
 
-  if (isHub) system.spawn(LeaseAuthority, { name: LEASES_NAME, args: [rt, store] });
-  system.spawn(HistoryServer, { name: nodeActor.history(config.node.id), args: [store] });
+  let verified = config.cluster === undefined;
+  system.spawn(HistoryServer, { name: nodeActor.history(config.node.id), args: [store, () => verified] });
   system.spawn(FilesServer, { name: nodeActor.files(config.node.id), args: [rt] });
   let poke = (): void => undefined;
   let closed = false;
@@ -174,13 +174,16 @@ export async function startCued(options: CuedOptions): Promise<Cued> {
   };
   const replicator = system.spawn(Replicator, { args: [rt, peers, () => poke(), onConflict] });
   if (config.cluster !== undefined) {
-    // Catch up before scheduling, so adoption, the orphan sweep and the first lease see the
-    // current history. A runner keeps trying (bounded) until it has pulled from the hub once:
-    // gossip introduces the hub's node before its actor names arrive.
+    // Catch up before granting or taking leases, so the identity check, adoption, the orphan
+    // sweep and the first lease see the current history. A runner keeps trying (bounded) until
+    // it has pulled from the hub once; the hub, until it has pulled from every daemon it sees.
+    // A hub that granted leases from a lost or old store would answer its runners' renewals as
+    // stale, and they would stop healthy jobs. (Gossip introduces a node before its names.)
     const until = now() + 2 * config.cluster.leaseTimeoutMs;
     for (;;) {
       await replicator.call("sync", 2 * config.cluster.leaseTimeoutMs).catch(() => 0);
-      if (isHub || now() >= until || (await replicator.call({ method: "pulledFrom", args: [hub] }).catch(() => false)) === true) break;
+      const done: unknown = await replicator.call({ method: "caughtUp", args: isHub ? [] : [hub] }).catch(() => false);
+      if (done === true || now() >= until) break;
       await new Promise((r) => setTimeout(r, 50));
     }
     const conflict: unknown = await replicator.call("conflict").catch(() => null);
@@ -188,7 +191,9 @@ export async function startCued(options: CuedOptions): Promise<Cued> {
       await shutdown();
       throw new IdentityConflictError(conflict);
     }
+    verified = true;
   }
+  if (isHub) system.spawn(LeaseAuthority, { name: LEASES_NAME, args: [rt, store] });
   const scheduler = system.spawn(Scheduler, { name: nodeActor.scheduler(config.node.id), args: [rt] });
   poke = () => scheduler.cast("poke");
   const gateway = system.spawn(Gateway, { name: nodeActor.gateway(config.node.id), args: [rt, scheduler] });

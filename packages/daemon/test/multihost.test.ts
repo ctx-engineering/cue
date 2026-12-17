@@ -55,11 +55,11 @@ describe("several daemons sharing one queue (M5 phase 2)", () => {
       ...over,
     });
 
-  const start = async (id: string, peers: readonly string[], wrapLeases?: (leases: LeaseStore) => LeaseStore, slot?: number) => {
+  const start = async (id: string, peers: readonly string[], wrapLeases?: (leases: LeaseStore) => LeaseStore, slot?: number, over: Partial<CueConfigInput> = {}) => {
     if (started.has(id)) rejoinedAt = Date.now();
     started.add(id);
     const cued = await startCued({
-      config: config(id, peers, {}, slot),
+      config: config(id, peers, over, slot),
       adapters: [claudeAdapter],
       network: { kind: "distributed", cookie: COOKIE },
       killGraceMs: 300,
@@ -214,23 +214,66 @@ describe("several daemons sharing one queue (M5 phase 2)", () => {
     await expect(start("runner-a", [hubSeed()])).rejects.toThrow(/another daemon uses this node id, or this data dir was lost/);
   }, 30_000);
 
-  it("a hub restarted from a lost data dir stops once a runner shows it its own history", async () => {
+  it("a hub restarted from a lost data dir refuses to start, without making runners drop running jobs as stale", async () => {
     const hub = await start("hub", []);
     const a = await start("runner-a", [hubSeed()]);
-    const submit = () => a.gateway.submit({ prompt: "say hi", requester: "tester", labels: ["a"] });
-    const { id } = await waitFor(() => submit().catch(() => undefined), 10_000, "hub reachable");
-    await settled(a, id);
+    const submit = (prompt: string) => a.gateway.submit({ prompt, requester: "tester", labels: ["a"] });
+    const { id: first } = await waitFor(() => submit("say hi").catch(() => undefined), 10_000, "hub reachable");
+    await settled(a, first);
+    const { id } = await submit("sleep 10; say late");
+    await waitFor(async () => ((await a.gateway.events({ id })).some((e) => e.type === "started") ? true : undefined), 10_000, "started");
 
     nodes = nodes.filter((n) => n !== hub);
     await hub.shutdown();
     rmSync(join(dir, "hub"), { recursive: true, force: true });
     // The hub has no seeds; runner-a finds it again through its own seed. Either the boot
     // sync or a later one sees the conflict.
-    const err = await start("hub", []).then(
+    // A slow sync tick: only the boot catch-up can find the conflict before runner-a's next renewal.
+    const err = await start("hub", [], undefined, undefined, { cluster: { hub: "hub", peers: [], syncIntervalMs: 5000, leaseTimeoutMs: 1000 } }).then(
       (fresh) => fresh.fatal,
       (e: unknown) => e,
     );
     expect(String(err)).toMatch(/node hub holds history up to seq 0, but runner-a has its seq/);
+    // The fresh hub never granted or renewed a lease, so runner-a was never told its lease is
+    // stale; it only stops its harness once renewals have failed for the fence period.
+    await new Promise((r) => setTimeout(r, 3000));
+    const lost = (await a.gateway.events({ id })).filter((e) => e.type === "lease-lost");
+    for (const e of lost) expect(JSON.stringify(e.data)).toContain("not renewed within the lease TTL");
+  }, 40_000);
+
+  it("refuses a second daemon under a node id in use even when both have history", async () => {
+    // The impostor's data dir holds its own history as runner-a: more rows than the real one.
+    mkdirSync(join(dir, "runner-a-3"), { recursive: true });
+    const fake = openSqliteStore(join(dir, "runner-a-3", "cue.db"), { origin: "runner-a" });
+    for (let i = 0; i < 30; i++) fake.appendAudit({ client: "impostor", method: "submit", ok: false, reason: "seeded", jobId: null });
+    fake.close();
+
+    const hub = await start("hub", []);
+    const a = await start("runner-a", [hubSeed()]);
+    const submit = () => a.gateway.submit({ prompt: "say hi", requester: "tester", labels: ["a"] });
+    const { id } = await waitFor(() => submit().catch(() => undefined), 10_000, "hub reachable");
+    await settled(hub, id);
+    await waitFor(async () => ((await hub.gateway.events({ id })).some((e) => e.type === "finished") ? true : undefined), 10_000, "runner-a's events on the hub");
+
+    await expect(start("runner-a", [hubSeed()], undefined, 3)).rejects.toThrow(/another daemon (runs under|uses) this node id/);
+    // The impostor's rows never reached the cluster, so the real runner-a keeps running.
+    const again = await a.gateway.submit({ prompt: "say again", requester: "tester", labels: ["a"] });
+    expect(await settled(hub, again.id)).toMatchObject({ status: "succeeded", node: "runner-a" });
+  }, 40_000);
+
+  it("forgets a harness once it is gone, so a restart never signals its pgid", async () => {
+    const hub = await start("hub", []);
+    const a = await start("runner-a", [hubSeed()]);
+    const submit = () => a.gateway.submit({ prompt: "sleep 30; say late", requester: "tester", labels: ["a"] });
+    const { id } = await waitFor(() => submit().catch(() => undefined), 10_000, "hub reachable");
+    await waitFor(async () => ((await a.gateway.events({ id })).some((e) => e.type === "started") ? true : undefined), 10_000, "started");
+    await a.gateway.cancel(id);
+    expect(await settled(hub, id)).toMatchObject({ status: "cancelled" });
+    nodes = nodes.filter((n) => n !== a);
+    await a.shutdown();
+    const store = openSqliteStore(join(dir, "runner-a", "cue.db"), { origin: "runner-a" });
+    expect(store.unexitedRuntimes()).toEqual([]);
+    store.close();
   }, 30_000);
 
   it("a restarted runner stops its harness for a job reclaimed while it was down, then runs the job again", async () => {

@@ -226,6 +226,12 @@ export interface Store {
    */
   unexitedRuntimes(): readonly { readonly jobId: JobId; readonly runtime: unknown }[];
   /**
+   * Forgets the harness process recorded in a job's local runtime, once it is known
+   * to be gone (or was just killed), so a reused pgid is never signalled later. Local
+   * and unfenced: it records a fact about this node's processes, not job state.
+   */
+  forgetHandle(id: JobId): void;
+  /**
    * Atomically requeues every job whose lease expired before `now`, fencing
    * out the old holders, and returns the leases it revoked. Jobs flagged for
    * cancellation become `cancelled` instead.
@@ -978,6 +984,10 @@ class SqliteStore implements Store {
 
   getRuntime(id: JobId): unknown {
     return this.job(id)?.runtime ?? null;
+  }
+
+  forgetHandle(id: JobId): void {
+    this.run(`UPDATE jobs SET runtime = json_set(runtime, '$.handle', NULL) WHERE id = ? AND runtime IS NOT NULL`, id);
   }
 
   unexitedRuntimes(): readonly { readonly jobId: JobId; readonly runtime: unknown }[] {

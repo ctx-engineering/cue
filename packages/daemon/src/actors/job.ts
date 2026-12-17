@@ -133,6 +133,13 @@ export const JobActor = createActor((ctx, self, rt: Runtime, initial: Lease, poo
   function stop(reason: string): void {
     if (stopped) return;
     stopped = true;
+    // The attempt is over, so its harness must be too (it normally exited or was just
+    // killed). Then forget its pgid, so neither a later attempt nor a restart's orphan sweep
+    // signals it once the pid is reused.
+    if (st.handle) {
+      if (rt.processes.status(st.handle, paths.exitCode).kind === "running") rt.processes.kill(st.handle, "SIGKILL");
+      rt.store.forgetHandle(id);
+    }
     scheduler.cast({ method: "jobDone", args: [id, reason] });
     ctx.exit();
   }

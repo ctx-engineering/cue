@@ -97,9 +97,12 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
       const handle = HandleSchema.safeParse(runtime);
       if (!handle.success) continue;
       const { pgid, unit } = handle.data.handle;
-      if (rt.processes.status({ pgid, unit }, jobPaths(rt.config.dataDir, jobId).exitCode).kind !== "running") continue;
-      rt.processes.kill({ pgid, unit }, "SIGKILL");
-      rt.store.appendEvent({ jobId, type: "orphan-killed", data: { pgid, unit, node: rt.owner } });
+      if (rt.processes.status({ pgid, unit }, jobPaths(rt.config.dataDir, jobId).exitCode).kind === "running") {
+        rt.processes.kill({ pgid, unit }, "SIGKILL");
+        rt.store.appendEvent({ jobId, type: "orphan-killed", data: { pgid, unit, node: rt.owner } });
+      }
+      // Either way the process is gone now: never signal that pgid again.
+      rt.store.forgetHandle(jobId);
     }
   }
 
