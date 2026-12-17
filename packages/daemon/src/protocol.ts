@@ -10,8 +10,19 @@ import type { JobRecordView, SchedulerStats } from "./types.js";
  * loading the store or the actors.
  */
 
-/** Registered name of the Gateway actor that client nodes look up. */
+/** Registered name of the hub's Gateway, the one older clients look up. */
 export const GATEWAY_NAME = "cue.gateway";
+
+/** Role every daemon joins the cluster with; CLI nodes have none. */
+export const CUED_ROLE = "cued";
+
+/** Per-node actor names: libeam keeps one actor per name cluster-wide, so each daemon registers its own. */
+export const nodeActor = {
+  gateway: (node: string) => `cue.gateway:${node}`,
+  scheduler: (node: string) => `cue.scheduler:${node}`,
+  history: (node: string) => `cue.history:${node}`,
+  files: (node: string) => `cue.files:${node}`,
+} as const;
 
 export type GatewayMethod = "ping" | "submit" | "status" | "list" | "cancel" | "logs" | "events" | "stats" | "audit";
 

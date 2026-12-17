@@ -578,6 +578,61 @@ describe("history", () => {
     expect(dst.readHistory({ origin: "hub", afterSeq: half, limit: 10_000 })).toEqual(rows.slice(half));
   });
 
+  it("never applies a row past a gap, so the vector keeps asking for the missing one", () => {
+    const src = open("hub");
+    exercise(src);
+    const rows = src.readHistory({ origin: "hub", limit: 10_000 });
+    const dst = open("replica");
+    expect(dst.applyHistory(rows.slice(0, 3))).toBe(3);
+    expect(dst.applyHistory(rows.slice(4, 6))).toBe(0);
+    expect(dst.historyVector()).toEqual({ hub: 3 });
+    expect(src.historyAfter(dst.historyVector()).map((r) => r.seq)).toEqual(rows.slice(3).map((r) => r.seq));
+    expect(dst.applyHistory(src.historyAfter(dst.historyVector()))).toBe(rows.length - 3);
+    expect(dst.listJobs({ limit: 100 })).toEqual(src.listJobs({ limit: 100 }));
+  });
+
+  it("ignores rows that claim to be its own origin", () => {
+    const src = open("hub");
+    exercise(src);
+    const dst = open("hub");
+    expect(dst.applyHistory(src.readHistory({ limit: 10_000 }))).toBe(0);
+    expect(dst.listJobs({})).toEqual([]);
+  });
+
+  it("holds back an event until its job's row arrives from another origin", () => {
+    const hub = open("hub");
+    const runner = open("mac");
+    const j = id();
+    hub.insertJob({ id: j, spec: spec(), candidates: ["claude:a"] });
+    runner.applyHistory(hub.historyAfter(runner.historyVector()));
+    runner.appendEvent({ jobId: j, type: "started", data: { n: 1 } });
+    runner.appendEvent({ jobId: j, type: "progress", data: { n: 2 } });
+    const viewer = open("laptop");
+    // The runner's events arrive first: nothing applies, nothing is skipped.
+    expect(viewer.applyHistory(runner.historyAfter({ hub: 1 }))).toBe(0);
+    expect(viewer.historyVector()).toEqual({});
+    expect(viewer.applyHistory(hub.historyAfter({}))).toBe(1);
+    expect(viewer.applyHistory(runner.historyAfter(viewer.historyVector()))).toBe(2);
+    expect(viewer.readEvents({ jobId: j }).map((e) => e.type)).toEqual(["started", "progress"]);
+    // In one batch, whatever its order, the job's row goes first.
+    const other = open("phone");
+    const batch = [...runner.historyAfter({ hub: 1 }), ...hub.historyAfter({})];
+    expect(other.applyHistory(batch)).toBe(3);
+    expect(other.historyVector()).toEqual({ hub: 1, mac: 2 });
+  });
+
+  it("serves every origin it holds after a peer's vector", () => {
+    const hub = open("hub");
+    const runner = open("mac");
+    const j = id();
+    hub.insertJob({ id: j, spec: spec(), candidates: ["claude:a"] });
+    runner.applyHistory(hub.historyAfter({}));
+    runner.appendEvent({ jobId: j, type: "a", data: null });
+    runner.appendEvent({ jobId: j, type: "b", data: null });
+    expect(runner.historyAfter({ mac: 1 }).map((r) => `${r.origin}/${r.seq}`)).toEqual(["hub/1", "mac/2"]);
+    expect(runner.historyAfter({}, 1).map((r) => `${r.origin}/${r.seq}`)).toEqual(["hub/1", "mac/1"]);
+  });
+
   it("records where a job ran and keeps it after the job finishes", () => {
     const s = open("n");
     const j = id();

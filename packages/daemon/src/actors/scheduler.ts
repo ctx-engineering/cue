@@ -1,9 +1,10 @@
 import { createActor, type ActorRef } from "libeam";
 import { budgetWindowStart, EMPTY_QUOTA, overBudget, recordRateLimit, recordStart, startBlocker, type QuotaState } from "@cue/router";
-import type { JobId } from "@cue/core";
-import type { Lease } from "@cue/store";
+import { poolKey, poolNode, type JobId } from "@cue/core";
+import type { JobRecord, Lease } from "@cue/store";
 import { errorMessage, type Runtime } from "../runtime.js";
 import { JobActor } from "./job.js";
+import { LeaseUnavailableError } from "./leases.js";
 
 interface Running {
   readonly pool: string;
@@ -17,6 +18,8 @@ export type PoolBlocker = "disabled" | "full" | "paused" | "rate" | "over-budget
 export type WaitReason =
   | { readonly kind: "pool"; readonly pool: string; readonly blocker: PoolBlocker; readonly until: number | null }
   | { readonly kind: "unknown-pool"; readonly pool: string }
+  /** The pool's node did not answer. */
+  | { readonly kind: "node-unreachable"; readonly pool: string; readonly node: string }
   | { readonly kind: "lane"; readonly lane: string; readonly blocker: "disabled" | "full" }
   /** A candidate pool is free but other jobs are ahead in the queue (or the next tick hasn't run). */
   | { readonly kind: "queue"; readonly pool: string };
@@ -29,6 +32,8 @@ export interface SchedulerStats {
   readonly budgets: Readonly<Record<string, { readonly spentUsd: number; readonly limitUsd: number; readonly exceeded: boolean }>>;
   /** Leased or running jobs per lane, with each configured lane's cap. */
   readonly lanes: Readonly<Record<string, { readonly active: number; readonly concurrency: number | null; readonly enabled: boolean }>>;
+  /** Nodes running pools whose stats are missing because they did not answer (cluster only). */
+  readonly unreachable?: readonly string[];
 }
 
 /**
@@ -76,8 +81,11 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
     return true;
   }
 
+  let adoptPending = false;
+
   /** Re-attaches to jobs this node held before a restart. */
   async function adopt(): Promise<void> {
+    adoptPending = false;
     const ttlMs = rt.config.limits.leaseTtlSec * 1000;
     for (const held of rt.store.activeLeases(rt.owner)) {
       if (running.has(held.jobId)) continue;
@@ -86,6 +94,11 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
         rt.store.appendEvent({ jobId: lease.jobId, type: "adopted", data: { owner: rt.owner } });
         await spawnJob(lease, held.pool);
       } catch (err) {
+        if (err instanceof LeaseUnavailableError) {
+          // The hub isn't reachable yet (typically right after this node started): try again on a later tick.
+          adoptPending = true;
+          return;
+        }
         rt.store.appendEvent({ jobId: held.jobId, type: "error", data: { message: `adopt failed: ${errorMessage(err)}` } });
       }
     }
@@ -109,22 +122,14 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
     return startBlocker({ state: quotas.get(key) ?? EMPTY_QUOTA, rule: pool.rate, now });
   }
 
-  function waitReasons(id: JobId): WaitReason[] {
-    const job = rt.store.getJob(id);
-    if (job?.status !== "queued") return [];
+  /** Why `job` isn't running on this node's candidate pools. Lane and unknown-pool reasons are the gateway's. */
+  function poolReasons(job: JobRecord): WaitReason[] {
+    if (job.status !== "queued") return [];
     const reasons: WaitReason[] = [];
-    const lane = job.spec.lane === undefined ? undefined : rt.config.lanes[job.spec.lane];
-    if (job.spec.lane !== undefined && lane !== undefined) {
-      if (!lane.enabled) reasons.push({ kind: "lane", lane: job.spec.lane, blocker: "disabled" });
-      else if ((rt.store.activeLaneCounts()[job.spec.lane] ?? 0) >= lane.concurrency) reasons.push({ kind: "lane", lane: job.spec.lane, blocker: "full" });
-    }
     const now = rt.now();
     const overSpent = overSpentPools(now);
     for (const pool of job.candidates) {
-      if (!rt.pools.has(pool)) {
-        reasons.push({ kind: "unknown-pool", pool });
-        continue;
-      }
+      if (!rt.pools.has(pool)) continue;
       const b = blocker(pool, now, overSpent);
       if (b === null) reasons.push({ kind: "queue", pool });
       else reasons.push({ kind: "pool", pool, blocker: b, until: b === "paused" ? (quotas.get(pool)?.pausedUntil ?? null) : null });
@@ -132,14 +137,48 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
     return reasons;
   }
 
+  /**
+   * Pools on other nodes that look able to start a job, judged from the
+   * replicated history (enabled, below concurrency, not paused, within budget).
+   * Their rate quotas live on their own node and are not known here.
+   */
+  function remoteAvailable(now: number): string[] {
+    const active = rt.store.activePoolCounts();
+    const pauses = rt.store.poolPauses();
+    return rt.config.pools
+      .filter((p) => poolNode(rt.config, p) !== rt.owner)
+      .filter((p) => {
+        const key = poolKey(p);
+        if (!p.enabled || (active[key] ?? 0) >= p.concurrency) return false;
+        if ((pauses[key] ?? 0) > now) return false;
+        return !(p.budget && overBudget(p.budget, rt.store.spendSince({ pool: key, since: budgetWindowStart(p.budget, now) })));
+      })
+      .map(poolKey);
+  }
+
+  /** One scheduling pass. While the hub is unreachable it ends early; the next tick tries again. */
   async function schedule(): Promise<void> {
-    const now = rt.now();
-    for (const lease of await rt.leases.reclaimExpired(now)) {
-      running.delete(lease.jobId);
-      rt.store.appendEvent({ jobId: lease.jobId, type: "lease-expired", data: { owner: lease.owner, fence: lease.fence } });
+    try {
+      await schedulePass();
+    } catch (err) {
+      if (!(err instanceof LeaseUnavailableError)) throw err;
     }
+  }
+
+  async function schedulePass(): Promise<void> {
+    if (adoptPending) await adopt();
+    const now = rt.now();
+    // Only the lease authority reclaims, so expiry is judged by one clock.
+    if (rt.hub === rt.owner) {
+      for (const lease of await rt.leases.reclaimExpired(now)) {
+        running.delete(lease.jobId);
+        rt.store.appendEvent({ jobId: lease.jobId, type: "lease-expired", data: { owner: lease.owner, fence: lease.fence } });
+      }
+    }
+    if (rt.pools.size === 0) return;
     const overSpent = overSpentPools(now);
     const available = (key: string): boolean => blocker(key, now, overSpent) === null;
+    const elsewhere = remoteAvailable(now);
     const ttlMs = rt.config.limits.leaseTtlSec * 1000;
 
     // Repeat until no pool can take anything: a pool filling up can make jobs
@@ -153,7 +192,7 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
           owner: rt.owner,
           ttlMs,
           now,
-          available: [...rt.pools.keys()].filter(available),
+          available: [...[...rt.pools.keys()].filter(available), ...elsewhere],
           lanes: rt.config.lanes,
         });
         if (lease === null) continue;
@@ -200,7 +239,7 @@ export const Scheduler = createActor((ctx, self, rt: Runtime) => {
     .onInfo("down", (msg: { actorRef: ActorRef }) => {
       forget((_id, r) => r.ref.id.id === msg.actorRef.id.id);
     })
-    .onCall("waitReasons", (id: JobId): WaitReason[] => waitReasons(id))
+    .onCall("poolReasons", (job: JobRecord): WaitReason[] => poolReasons(job))
     .onCall("stats", (): SchedulerStats => {
       const byPool: Record<string, string[]> = {};
       for (const [id, r] of running) (byPool[r.pool] ??= []).push(id);

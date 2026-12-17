@@ -30,6 +30,8 @@ export function describeWait(reason: WaitReason): string {
     }
     case "unknown-pool":
       return `pool ${reason.pool} is no longer configured`;
+    case "node-unreachable":
+      return `pool ${reason.pool} runs on node ${reason.node}, which did not answer`;
     case "lane":
       return `lane ${reason.lane} ${reason.blocker === "full" ? "at its concurrency limit" : "disabled"}`;
     case "queue":

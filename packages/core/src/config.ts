@@ -42,6 +42,8 @@ const PoolSchema = z.object({
   /** Overrides `safety.onDenial` for this pool. */
   onDenial: z.enum(["flag", "block"]).optional(),
   enabled: z.boolean().default(true),
+  /** Node (`node.id`) whose daemon runs this pool's jobs. Default: the node reading the config. */
+  node: z.string().min(1).optional(),
 });
 
 const RuleSchema = z.object({
@@ -116,6 +118,23 @@ export const CueConfigSchema = z.object({
       gossipIntervalMs: z.number().int().positive().default(200),
     })
     .prefault({}),
+  /**
+   * Several daemons sharing one queue (M5). Omitted: this node is a cluster of
+   * one. Use the same `cluster` and `pools` on every node; each daemon runs only
+   * the pools bound to its own `node.id`.
+   */
+  cluster: z
+    .object({
+      /** `node.id` of the lease authority: the only node that grants, renews and reclaims leases. */
+      hub: z.string().min(1),
+      /** Gossip addresses (`host:port+2`) of other daemons to join through. */
+      peers: z.array(z.string().min(1)).default([]),
+      /** How often each daemon pulls missing history rows from its peers. */
+      syncIntervalMs: z.number().int().positive().default(500),
+      /** How long a lease call to the hub may take before it counts as unreachable. */
+      leaseTimeoutMs: z.number().int().positive().default(5000),
+    })
+    .optional(),
   limits: z
     .object({
       defaultMaxMinutes: z.number().positive().default(60),
@@ -181,11 +200,25 @@ export function poolKey(pool: Pick<PoolConfig, "harness" | "account">): string {
   return `${pool.harness}:${pool.account}`;
 }
 
+/** Node whose daemon runs `pool`'s jobs. */
+export function poolNode(config: Pick<CueConfig, "node">, pool: Pick<PoolConfig, "node">): string {
+  return pool.node ?? config.node.id;
+}
+
+/** The lease authority: `cluster.hub`, or this node when there is no cluster. */
+export function hubNode(config: Pick<CueConfig, "node" | "cluster">): string {
+  return config.cluster?.hub ?? config.node.id;
+}
+
 export function parseConfig(input: unknown): CueConfig {
   const config = CueConfigSchema.parse(input);
   const keys = config.pools.map(poolKey);
   const dup = keys.find((k, i) => keys.indexOf(k) !== i);
   if (dup) throw new Error(`duplicate pool ${dup}`);
+  if (config.cluster === undefined) {
+    const remote = config.pools.find((p) => poolNode(config, p) !== config.node.id);
+    if (remote) throw new Error(`pool ${poolKey(remote)} runs on node ${remote.node ?? ""}, but no cluster is configured`);
+  }
   const seen = new Map<string, string>();
   for (const [name, client] of Object.entries(config.clients)) {
     try {

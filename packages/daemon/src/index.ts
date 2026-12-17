@@ -8,4 +8,5 @@ export { Gateway, type SubmitReply, type CancelReply } from "./actors/gateway.js
 export * from "./auth.js";
 export { Scheduler } from "./actors/scheduler.js";
 export { JobActor } from "./actors/job.js";
+export { LeaseAuthority, LeaseUnavailableError, remoteLeaseStore, type LeaseReply } from "./actors/leases.js";
 export * from "./notify.js";

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { generateClientKey, isTerminal, newJobId, parseConfig, poolKey, JobSpecSchema } from "@cue/core";
+import { generateClientKey, hubNode, isTerminal, newJobId, parseConfig, poolKey, poolNode, JobSpecSchema } from "@cue/core";
 
 describe("core", () => {
   it("parses a minimal cue.yaml with defaults", () => {
@@ -11,6 +11,21 @@ describe("core", () => {
 
   it("rejects duplicate pools", () => {
     expect(() => parseConfig({ pools: [{ harness: "claude" }, { harness: "claude" }] })).toThrow(/duplicate pool/);
+  });
+
+  it("binds pools to nodes and names the hub", () => {
+    const single = parseConfig({ node: { id: "mac" }, pools: [{ harness: "claude" }] });
+    expect(hubNode(single)).toBe("mac");
+    expect(single.pools.map((p) => poolNode(single, p))).toEqual(["mac"]);
+    expect(() => parseConfig({ node: { id: "mac" }, pools: [{ harness: "claude", node: "n1" }] })).toThrow(/runs on node n1, but no cluster/);
+    const cluster = parseConfig({
+      node: { id: "mac" },
+      cluster: { hub: "n1", peers: ["n1:47102"] },
+      pools: [{ harness: "claude", account: "a" }, { harness: "claude", account: "b", node: "n1" }],
+    });
+    expect(hubNode(cluster)).toBe("n1");
+    expect(cluster.pools.map((p) => poolNode(cluster, p))).toEqual(["mac", "n1"]);
+    expect(cluster.cluster?.syncIntervalMs).toBe(500);
   });
 
   it("validates clients", () => {

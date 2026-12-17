@@ -1,11 +1,13 @@
 import { randomBytes } from "node:crypto";
-import { createSystem, type System } from "libeam";
-import { GATEWAY_NAME, gatewayClient, type GatewayClient, type Signer } from "@cue/daemon/protocol";
+import { createSystem, DistributedCluster, type ActorRef, type System } from "libeam";
+import { CUED_ROLE, GATEWAY_NAME, gatewayClient, nodeActor, type GatewayClient, type Signer } from "@cue/daemon/protocol";
 
 /**
  * The CLI is itself a short-lived libeam node: it joins the cluster via
- * seeds (gossip `host:port`) with the shared cookie, looks up `cue.gateway`
- * and calls it directly.
+ * seeds (gossip `host:port`) with the shared cookie, finds a daemon's gateway
+ * and calls it directly. Every daemon serves reads from its own copy of the
+ * history, so the CLI prefers the daemon it joined through and falls back to
+ * any other, then to the hub's `cue.gateway` (daemons before 0.4 register only that).
  */
 export interface ClientOptions {
   readonly seeds: readonly string[];
@@ -50,15 +52,41 @@ async function join(options: ClientOptions): Promise<System> {
   throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }
 
+/** Daemons in the cluster, the ones reached through a seed first. */
+function daemons(system: System, seeds: readonly string[]): string[] {
+  const cluster = system.cluster;
+  if (!(cluster instanceof DistributedCluster)) return [];
+  const ids = cluster.getMembersByRole(CUED_ROLE);
+  const viaSeed = (id: string) => {
+    const gossip = cluster.getLivePeers().find((p) => p.id === id)?.gossipAddress ?? "";
+    return seeds.some((seed) => gossip.endsWith(`//${seed}`) || gossip === seed) ? 0 : 1;
+  };
+  return [...ids].sort((a, b) => viaSeed(a) - viaSeed(b));
+}
+
 export async function connect(options: ClientOptions): Promise<CueClient> {
   if (options.seeds.length === 0) throw new Error("no seeds: set CUE_SEEDS to the daemon's gossip address (host:port+2)");
   if (options.cookie.length < 16) throw new Error("CUE_COOKIE must be at least 16 characters");
   const system = await join(options);
-  const until = Date.now() + (options.timeoutMs ?? 10_000);
+  const started = Date.now();
+  const until = started + (options.timeoutMs ?? 10_000);
+  const done = (ref: ActorRef): CueClient => ({ gateway: gatewayClient(ref, options.signer ? { signer: options.signer } : {}), close: () => system.shutdown() });
   try {
     for (;;) {
-      const ref = await system.getActorByName(GATEWAY_NAME);
-      if (ref) return { gateway: gatewayClient(ref, options.signer ? { signer: options.signer } : {}), close: () => system.shutdown() };
+      for (const node of daemons(system, options.seeds)) {
+        const ref = await system.getActorByName(nodeActor.gateway(node));
+        if (ref === null) continue;
+        const alive = await gatewayClient(ref, { timeoutMs: 2000 })
+          .ping()
+          .then(
+            () => true,
+            () => false,
+          );
+        if (alive) return done(ref);
+      }
+      // Give gossip a moment to report the daemons' roles before settling for the hub's name.
+      const hub = Date.now() - started < 1000 ? null : await system.getActorByName(GATEWAY_NAME);
+      if (hub) return done(hub);
       if (Date.now() > until) throw new Error(`no ${GATEWAY_NAME} reachable via ${options.seeds.join(", ")}`);
       await new Promise((r) => setTimeout(r, 50));
     }
