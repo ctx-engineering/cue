@@ -29,9 +29,6 @@ const summary = (j: JobRecordView) => ({ id: j.id, status: j.status, node: j.nod
 describe("several daemons sharing one queue (M5 phase 2)", () => {
   let dir: string;
   let nodes: Cued[] = [];
-  /** Node ids started in this test, and when one last started again under the same id. */
-  let started = new Set<string>();
-  let rejoinedAt = 0;
   // Each daemon binds port, port+1 and port+2. Below Linux's ephemeral range (32768+).
   let base = 0;
 
@@ -56,8 +53,6 @@ describe("several daemons sharing one queue (M5 phase 2)", () => {
     });
 
   const start = async (id: string, peers: readonly string[], wrapLeases?: (leases: LeaseStore) => LeaseStore, slot?: number, over: Partial<CueConfigInput> = {}) => {
-    if (started.has(id)) rejoinedAt = Date.now();
-    started.add(id);
     const cued = await startCued({
       config: config(id, peers, over, slot),
       adapters: [claudeAdapter],
@@ -81,14 +76,8 @@ describe("several daemons sharing one queue (M5 phase 2)", () => {
     base = 20000 + 9 * Math.floor(Math.random() * 1300);
   });
   afterEach(async () => {
-    // libeam 0.5.5: peers of a node that rejoined under the same id re-send group members at
-    // 500 ms and 2 s, and those timers outlive shutdown (reported upstream). Let them run first.
-    const settle = rejoinedAt + 2200 - Date.now();
-    if (settle > 0) await new Promise((r) => setTimeout(r, settle));
     for (const n of nodes.reverse()) await n.shutdown();
     nodes = [];
-    started = new Set();
-    rejoinedAt = 0;
     rmSync(dir, { recursive: true, force: true });
   });
 
