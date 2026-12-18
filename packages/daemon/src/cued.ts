@@ -2,12 +2,23 @@
 import { loggerConfig } from "libeam";
 import { loadConfig, messagingClient, VERSION } from "@cue/core";
 import { claudeAdapter, codexAdapter } from "@cue/harness";
-import { startCued } from "./daemon.js";
+import { describeConfig, startCued } from "./daemon.js";
 import { agentSocketPath } from "./messaging/socket.js";
 
 if (process.argv[2] === "--version" || process.argv[2] === "-v") {
   process.stdout.write(`${VERSION}\n`);
   process.exit(0);
+}
+if (process.argv[2] === "--check") {
+  // Validate a config without starting anything: before restarting with an edited cue.yaml.
+  try {
+    for (const line of describeConfig(loadConfig(process.argv[3] ?? "cue.yaml"), [claudeAdapter, codexAdapter])) process.stdout.write(`${line}\n`);
+    process.stdout.write("ok\n");
+    process.exit(0);
+  } catch (err) {
+    process.stderr.write(`cued: ${err instanceof Error ? err.message : String(err)}\n`);
+    process.exit(1);
+  }
 }
 const configPath = process.argv[2] ?? "cue.yaml";
 const level = process.env["CUE_LOG_LEVEL"];

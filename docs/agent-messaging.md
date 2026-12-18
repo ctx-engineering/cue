@@ -76,8 +76,10 @@ still works.
    - allow rules for the messaging verbs (`cue send`, `inbox`, `ack`, `agents`, `name`, `sent`).
      Job verbs such as `submit` and `cancel` still ask.
 
-   It also writes two skills, `cue-messaging` and `cue-jobs`, which agents load when they need
-   them.
+   It also writes three skills, which agents load when they need them:
+   - `cue-messaging` for messages;
+   - `cue-jobs` for the job queue;
+   - `cue-setup` for installing, upgrading, running `cued`, pools and onboarding machines.
    - Run it again after upgrading cue to refresh the skills.
    - `--dry-run` shows what it would change.
    - `--remove` takes everything out again.
