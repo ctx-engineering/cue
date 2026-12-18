@@ -64,7 +64,9 @@ export async function startDaemon(prefix: string, extraYaml: (dir: string) => re
       "",
     ].join("\n"),
   );
-  const env: NodeJS.ProcessEnv = { ...process.env, CUE_COOKIE: COOKIE, CUE_SEEDS: `127.0.0.1:${port + 2}`, CUE_REQUESTER: "cli-tester", CUE_AGENT_SOCKET: join(dir, "agent.sock") };
+  // A Claude Code session running the tests exports its own CUE_SESSION_ID; keep it out.
+  const { CUE_SESSION_ID: _outer, ...inherited } = process.env;
+  const env: NodeJS.ProcessEnv = { ...inherited, CUE_COOKIE: COOKIE, CUE_SEEDS: `127.0.0.1:${port + 2}`, CUE_REQUESTER: "cli-tester", CUE_AGENT_SOCKET: join(dir, "agent.sock") };
   let log = "";
   const daemon: ChildProcess = spawn(process.execPath, [CUED, join(dir, "cue.yaml")], { env, stdio: ["ignore", "ignore", "pipe"] });
   daemon.stderr?.on("data", (d: Buffer) => {

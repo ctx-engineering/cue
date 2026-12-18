@@ -119,8 +119,7 @@ describe("agent messaging in cued", () => {
     expect(sent.online).toBe(true);
     const got = await waitFor(() => b.pushed[0], 2000, "push");
     expect(got.message).toMatchObject({ id: sent.id, body: "hello b", fromAlias: "n1/cue", toAlias: "n1/cue-2", fromClient: "n1" });
-    expect(got.text).toContain("from n1/cue (client n1, verified by cue)");
-    expect(got.text).toContain('reply: cue send n1/cue "<text>"');
+    expect(got.text).toBe(`[cue ${sent.id} from n1/cue]\nhello b`);
 
     // Pushed but not acked: still in the inbox until acked.
     const inbox = Msgs.parse(await b.c.request("inbox", { session: "sess-b" }));
@@ -241,7 +240,7 @@ describe("agent messaging in cued", () => {
     const reply = await c.gateway.send({ to: "n1/bee", body: "from afar" });
     await waitFor(() => b.pushed[0], 2000, "push");
     expect(b.pushed[0]?.message).toMatchObject({ fromClient: null, fromAlias: null, body: "from afar" });
-    expect(b.pushed[0]?.text).toContain("(unverified)");
+    expect(b.pushed[0]?.text).toBe("[cue " + b.pushed[0]?.message.id + " from an unknown sender, unverified, no reply address]\nfrom afar");
     expect((await c.gateway.agents()).map((a) => a.primary)).toEqual(["n1/bee"]);
     expect((await c.gateway.inbox({ agent: "n1/bee" })).map((m) => m.id)).toEqual([reply.id]);
     expect(await c.gateway.ack({ agent: "n1/bee", ids: [reply.id] })).toEqual([reply.id]);

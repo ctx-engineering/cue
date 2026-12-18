@@ -81,7 +81,7 @@ describe("cue agent messaging against a real cued", () => {
     const id = sent.stdout.split(" ")[0] ?? "";
     expect(id).toMatch(/^msg-\d{8}-[0-9a-f]{10}$/);
     await waitFor(() => (out.includes("hello bee") ? true : undefined), 5000, "push");
-    expect(out).toContain(`[cue message ${id} to cli-test-node/bee from client cli-test-node (client cli-test-node, verified by cue)]`);
+    expect(out).toContain(`[cue ${id} from client cli-test-node, no reply address]\nhello bee`);
 
     const agents = await cue(["agents"]);
     expect(agents.stdout).toMatch(/cli-test-node\/bee\s+online/);
