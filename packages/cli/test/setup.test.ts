@@ -64,7 +64,7 @@ describe("cue setup for Claude Code", () => {
       },
       permissions: { allow: ["Bash(git status)", ...CLAUDE_ALLOW_RULES], deny: ["Read(.env)"] },
     });
-    for (const name of ["cue-messaging", "cue-jobs"]) {
+    for (const name of ["cue-messaging", "cue-setup", "cue-jobs"]) {
       const skill = readFileSync(join(config, "skills", name, "SKILL.md"), "utf8");
       expect(skill).toMatch(new RegExp(`^---\\nname: ${name}\\ndescription: ".+"\\n---\\n`));
       expect(skill).toContain(SKILL_MARKER);

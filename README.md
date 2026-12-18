@@ -133,8 +133,8 @@ reaches another Claude Code session, waking it when idle. Each host with session
 which serves a local agent socket. A Claude Code `SessionStart` hook (`cue claude-hook
 session-start`) registers the session under a stable agent with readable aliases (its folder, or
 the name the user gave the session), and messages are kept until the session has queued them.
-`cue setup` installs the hooks, permission rules and cue's skills (`cue-messaging`, `cue-jobs`)
-into Claude Code. Other coding agents will follow. See
+`cue setup` installs the hooks, permission rules and cue's skills (`cue-messaging`, `cue-jobs`,
+`cue-setup`) into Claude Code. Other coding agents will follow. See
 [docs/agent-messaging.md](docs/agent-messaging.md).
 
 ## Extension model: hooks and plugins
@@ -164,6 +164,7 @@ From npm, both binaries come in one package:
 
 ```sh
 npm install -g @ctx-engineering/cue               # Node >= 22.13; provides cue and cued
+cued --check cue.yaml                             # validate a config (pools, cluster, routing); starts nothing
 cued cue.yaml
 ```
 

@@ -102,7 +102,7 @@ const MessagingSchema = z
      * Required when `clients` are configured; without clients it defaults to the node id.
      */
     client: z.string().min(1).optional(),
-    /** Local agent socket. Default `<dataDir>/agent.sock`. Mode 0600: only the daemon's OS user can use it. */
+    /** Local agent socket. Default `~/.cue/agent.sock`. Mode 0600: only the daemon's OS user can use it. */
     socket: z.string().min(1).optional(),
     /** Largest message body, in bytes of UTF-8. */
     maxBytes: z.number().int().positive().max(1_000_000).default(65_536),

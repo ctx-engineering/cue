@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { createSystem, type System } from "libeam";
-import { hubNode, messagingClient, type CueConfig } from "@cue/core";
+import { hubNode, messagingClient, poolKey, poolNode, type CueConfig } from "@cue/core";
 import type { HarnessAdapter } from "@cue/harness";
 import { localLeaseStore, openSqliteStore, type LeaseStore, type Store } from "@cue/store";
 import { CUED_ROLE, FilesServer, HistoryServer, IdentityConflictError, LEASES_NAME, nodeActor, Replicator, systemPeers } from "./actors/cluster.js";
@@ -79,6 +79,47 @@ export interface Cued {
   readonly fatal: Promise<Error>;
 }
 
+/** Throws when one of this node's pools has no adapter or options its adapter rejects. Other nodes' pools are theirs to check. */
+export function validatePools(config: CueConfig, adapters: readonly HarnessAdapter[]): void {
+  for (const pool of poolMap(config).values()) {
+    const adapter = adapters.find((a) => a.id === pool.harness);
+    if (!adapter) throw new Error(`pool ${pool.harness}:${pool.account} uses unknown harness "${pool.harness}"`);
+    try {
+      adapter.validateOptions?.(pool.options);
+    } catch (err) {
+      throw new Error(`pool ${pool.harness}:${pool.account} has invalid options: ${errorMessage(err)}`);
+    }
+  }
+}
+
+/**
+ * What `cued --check` prints for a config that loads and validates: this node,
+ * the cluster, which pools run here and which run elsewhere. Throws like
+ * `startCued` would for a config it refuses, without opening the store or the network.
+ */
+export function describeConfig(config: CueConfig, adapters: readonly HarnessAdapter[]): string[] {
+  validatePools(config, adapters);
+  const here = config.pools.filter((p) => poolNode(config, p) === config.node.id);
+  const elsewhere = config.pools.filter((p) => poolNode(config, p) !== config.node.id);
+  const pool = (p: CueConfig["pools"][number]) => `${poolKey(p)} (concurrency ${p.concurrency}${p.enabled ? "" : ", disabled"})`;
+  const lines = [
+    `node ${config.node.id}, data in ${config.dataDir}, gossip ${config.node.advertiseAddress ?? config.node.bindAddress}:${config.node.port + 2}`,
+    config.cluster === undefined ? "no cluster: a single node" : `cluster hub ${config.cluster.hub}${config.cluster.hub === config.node.id ? " (this node)" : ""}, peers ${config.cluster.peers.join(", ") || "none"}`,
+    `pools here: ${here.map(pool).join(", ") || "none"}`,
+  ];
+  if (elsewhere.length > 0) lines.push(`pools on other nodes: ${elsewhere.map((p) => `${poolKey(p)}@${poolNode(config, p)}`).join(", ")}`);
+  if (config.cluster !== undefined) {
+    const unbound = config.pools.filter((p) => p.node === undefined).map(poolKey);
+    if (unbound.length > 0) lines.push(`warning: ${unbound.join(", ")} ha${unbound.length === 1 ? "s" : "ve"} no node: each daemon would take ${unbound.length === 1 ? "it" : "them"} as its own; set pools[].node`);
+  }
+  const routed = new Set(config.routing.flatMap((r) => r.use));
+  const unrouted = config.routing.length === 0 ? [] : config.pools.filter((p) => !routed.has(poolKey(p)) && !routed.has(p.harness)).map(poolKey);
+  if (unrouted.length > 0) lines.push(`warning: no routing rule uses ${unrouted.join(", ")}; only jobs pinned with "harness" reach ${unrouted.length === 1 ? "it" : "them"}`);
+  const messaging = config.messaging.enabled ? messagingClient(config) : null;
+  lines.push(messaging === null ? "agent messaging: off" : `agent messaging: on, as client ${messaging}`);
+  return lines;
+}
+
 export async function startCued(options: CuedOptions): Promise<Cued> {
   const { config } = options;
   ensureDir(config.dataDir);
@@ -99,16 +140,7 @@ export async function startCued(options: CuedOptions): Promise<Cued> {
   const network = options.network ?? { kind: "distributed" };
   let system: System;
   try {
-    // Only this node's pools need their harness here.
-    for (const pool of poolMap(config).values()) {
-      const adapter = options.adapters.find((a) => a.id === pool.harness);
-      if (!adapter) throw new Error(`pool ${pool.harness}:${pool.account} uses unknown harness "${pool.harness}"`);
-      try {
-        adapter.validateOptions?.(pool.options);
-      } catch (err) {
-        throw new Error(`pool ${pool.harness}:${pool.account} has invalid options: ${errorMessage(err)}`);
-      }
-    }
+    validatePools(config, options.adapters);
     if (network.kind === "local") {
       if (config.cluster !== undefined) throw new Error("a cluster needs the distributed network");
       system = createSystem({ nodeId: config.node.id });
