@@ -1,4 +1,5 @@
-import { join } from "node:path";
+import { existsSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { z } from "zod";
 import { readText, type FileChange, type HarnessInstaller, type Scope, type SetupContext, type SetupPlan } from "./plan.js";
 import { CUE_SKILLS, renderSkill, SKILL_MARKER } from "./skills.js";
@@ -89,7 +90,8 @@ function withoutCue(settings: Settings): Settings {
 }
 
 function withCue(settings: Settings, cueCommand: string, hooks: boolean): Settings {
-  const out = withoutCue(settings);
+  // Without hooks, only the allow rules are refreshed; hooks already here stay.
+  const out = hooks ? withoutCue(settings) : { ...withoutCue(settings), ...(settings.hooks === undefined ? {} : { hooks: settings.hooks }) };
   if (hooks) {
     const all = { ...(out.hooks ?? {}) };
     for (const [event, arg] of Object.entries(HOOK_EVENTS)) {
@@ -133,10 +135,15 @@ export const claudeInstaller: HarnessInstaller = {
     const before = readText(path);
     const settings = parseSettings(path, before);
     let installHooks = !ctx.remove;
-    if (installHooks && !ctx.force) {
+    // Hooks already in this scope are refreshed in place; only a new install checks the other scopes.
+    if (installHooks && !ctx.force && !hasCueHooks(settings)) {
+      // Project and local settings exist only inside a repository. From a folder that is not one
+      // (the home folder, say), <dir>/.claude can be a Claude config directory, not a project.
+      const inRepo = existsSync(join(ctx.root, ".git"));
       const elsewhere = (["user", "project", "local"] as const)
-        .filter((s) => s !== ctx.scope)
+        .filter((s) => s !== ctx.scope && (s === "user" || inRepo))
         .map((s) => settingsPath(ctx, s))
+        .filter((p) => resolve(p) !== resolve(path))
         .filter((p) => {
           try {
             return hasCueHooks(parseSettings(p, readText(p)));

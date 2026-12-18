@@ -113,6 +113,33 @@ describe("cue setup for Claude Code", () => {
     expect(JSON.stringify(json(join(repo, ".claude", "settings.json"))["hooks"])).toContain("claude-hook session-end");
   });
 
+  it("from a folder that is not a repository, never mistakes a Claude config dir for a project", () => {
+    // Run from HOME, where ~/.claude/settings.json is a Claude config (another instance's user settings).
+    const otherRoot = join(home, ".claude");
+    mkdirSync(otherRoot, { recursive: true });
+    writeFileSync(join(otherRoot, "settings.json"), JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: "command", command: "cue claude-hook session-start" }] }] } }));
+    // This instance (CLAUDE_CONFIG_DIR) gets its own hooks.
+    expect(setup([], { cwd: home })).toBe(0);
+    expect(err).toBe("");
+    expect(JSON.stringify(json(join(config, "settings.json")))).toContain("claude-hook session-start");
+    // The default instance's own settings, set up from HOME, keep their hooks.
+    out = "";
+    err = "";
+    const command = parseCommand(["setup"]);
+    if (command.kind !== "setup") throw new Error("not setup");
+    expect(runSetup(command, { out: (t) => (out += t), err: (t) => (err += t), env: { HOME: home, PATH: bin }, cwd: home, self: "/x/cue.js" })).toBe(0);
+    expect(err).toBe("");
+    expect(JSON.stringify(json(join(otherRoot, "settings.json")))).toContain("claude-hook session-start");
+  });
+
+  it("keeps hooks already in this scope when re-run while another scope has them too", () => {
+    expect(setup(["--scope", "project", "--force"])).toBe(0);
+    expect(setup([])).toBe(0);
+    expect(err).toMatch(/not adding them here too/);
+    expect(setup(["--scope", "project"])).toBe(0);
+    expect(JSON.stringify(json(join(repo, ".claude", "settings.json"))["hooks"])).toContain("claude-hook session-start");
+  });
+
   it("refuses settings it cannot parse and leaves them alone", () => {
     writeFileSync(join(config, "settings.json"), "{ not json");
     expect(setup([])).toBe(1);
