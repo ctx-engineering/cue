@@ -304,7 +304,7 @@ async function claudeHook(event: "session-start" | "session-end", io: MessagingI
     io.out(
       [
         `cue messaging: this session is the agent ${me}${others.length > 0 ? ` (also reachable as ${others.join(", ")})` : ""}.`,
-        "Other agents' messages arrive as messages from another session, headed [cue message <id> ... from <alias> ...]; reply with cue send.",
+        "Other agents' messages arrive as messages from another session, signed [cue <id> from <alias>] (sent to any of your aliases); reply with cue send <alias>, or to the alias after \"reply to\" when the signature has one.",
         "  cue send <alias> \"<text>\"   message another agent      cue agents   who is there",
         "  cue inbox                    messages not yet delivered   cue ack <id> after handling one read from cue inbox",
         "  cue name <new>               add an alias and make it primary (old aliases keep working)",

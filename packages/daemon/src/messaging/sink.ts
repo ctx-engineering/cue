@@ -22,15 +22,19 @@ export interface SessionSink {
 }
 
 /**
- * The text a session receives. cue's header names the verified sender and
- * sits inside the harness's own peer framing, which already marks the text
- * as not from the user.
+ * The text a session receives: a one-line cue signature, then the body.
+ * The signature names the sender (verified unless it says otherwise) and the
+ * id; it adds a reply address only when replies go somewhere other than the
+ * sender. What messaging is and how to answer lives in the cue-messaging skill
+ * and the SessionStart context, not in every message.
  */
 export function renderMessage(m: MessageRecord): string {
-  const from = m.fromAlias ?? (m.fromClient === null ? "an unidentified sender" : `client ${m.fromClient}`);
-  const verified = m.fromClient === null ? "unverified" : `client ${m.fromClient}, verified by cue`;
+  const from = m.fromAlias ?? (m.fromClient === null ? "an unknown sender" : `client ${m.fromClient}`);
+  const notes: string[] = [];
+  if (m.fromClient === null) notes.push("unverified");
   const replyTo = m.replyTo ?? m.fromAlias;
-  const lines = [`[cue message ${m.id} to ${m.toAlias} from ${from} (${verified})]`, m.body];
-  if (replyTo !== null) lines.push(`— reply: cue send ${replyTo} "<text>"`);
-  return lines.join("\n");
+  if (replyTo === null) notes.push("no reply address");
+  else if (replyTo !== m.fromAlias) notes.push(`reply to ${replyTo}`);
+  const tail = notes.length === 0 ? "" : `, ${notes.join(", ")}`;
+  return `[cue ${m.id} from ${from}${tail}]\n${m.body}`;
 }
