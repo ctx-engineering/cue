@@ -1,5 +1,6 @@
 import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -39,6 +40,11 @@ export interface Daemon {
   /** Environment for `cue` pointing at this daemon. */
   readonly env: NodeJS.ProcessEnv;
   log(): string;
+  /**
+   * Stops cued with SIGTERM (as systemd and launchd do), runs `between` while it is down,
+   * and starts it again on the same config and data. `log()` then covers the new run only.
+   */
+  restart(between?: () => void | Promise<void>): Promise<void>;
   stop(): Promise<void>;
 }
 
@@ -68,26 +74,77 @@ export async function startDaemon(prefix: string, extraYaml: (dir: string) => re
   const { CUE_SESSION_ID: _outer, ...inherited } = process.env;
   const env: NodeJS.ProcessEnv = { ...inherited, CUE_COOKIE: COOKIE, CUE_SEEDS: `127.0.0.1:${port + 2}`, CUE_REQUESTER: "cli-tester", CUE_AGENT_SOCKET: join(dir, "agent.sock") };
   let log = "";
-  const daemon: ChildProcess = spawn(process.execPath, [CUED, join(dir, "cue.yaml")], { env, stdio: ["ignore", "ignore", "pipe"] });
-  daemon.stderr?.on("data", (d: Buffer) => {
-    log += d.toString();
-  });
-  const until = Date.now() + 15_000;
-  while (!log.includes("up;")) {
-    if (Date.now() > until || daemon.exitCode !== null) throw new Error(`cued did not start: ${log}`);
-    await new Promise((r) => setTimeout(r, 50));
-  }
+  let daemon: ChildProcess;
+  const boot = async () => {
+    log = "";
+    daemon = spawn(process.execPath, [CUED, join(dir, "cue.yaml")], { env, stdio: ["ignore", "ignore", "pipe"] });
+    daemon.stderr?.on("data", (d: Buffer) => {
+      log += d.toString();
+    });
+    const until = Date.now() + 15_000;
+    while (!log.includes("up;")) {
+      if (Date.now() > until || daemon.exitCode !== null) throw new Error(`cued did not start: ${log}`);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  };
+  const halt = async () => {
+    if (daemon.exitCode === null && daemon.signalCode === null) {
+      const exited = new Promise((r) => daemon.once("exit", r));
+      daemon.kill("SIGTERM");
+      await exited;
+    }
+  };
+  await boot();
   return {
     dir,
     env,
     log: () => log,
+    async restart(between) {
+      await halt();
+      await between?.();
+      await boot();
+    },
     async stop() {
-      if (daemon.exitCode === null) {
-        const exited = new Promise((r) => daemon.once("exit", r));
-        daemon.kill("SIGTERM");
-        await exited;
-      }
+      await halt();
       rmSync(dir, { recursive: true, force: true });
     },
   };
+}
+
+export async function waitFor<T>(fn: () => T | undefined | Promise<T | undefined>, timeoutMs = 10_000, label = "condition"): Promise<T> {
+  const until = Date.now() + timeoutMs;
+  for (;;) {
+    const v = await fn();
+    if (v !== undefined) return v;
+    if (Date.now() > until) throw new Error(`timed out waiting for ${label}`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+/**
+ * A stand-in for a Claude Code session: a Unix socket named `<pid>.sock` (this
+ * test process is the "Claude" pid) that takes the auth and user lines and, like
+ * Claude Code, writes a queue-operation enqueue line to the transcript.
+ */
+export function fakeClaude(dir: string, pid: number = process.pid): { socket: string; transcript: string; received: string[]; server: Server } {
+  const socket = join(dir, `${pid}.sock`);
+  const transcript = join(dir, "transcript.jsonl");
+  writeFileSync(transcript, `${JSON.stringify({ type: "system", subtype: "init" })}\n`);
+  const received: string[] = [];
+  const server = createServer((conn) => {
+    let buf = "";
+    conn.setEncoding("utf8");
+    conn.on("data", (d: string) => {
+      buf += d;
+    });
+    conn.on("end", () => {
+      const [auth, user] = buf.trim().split("\n").map((l) => JSON.parse(l));
+      if (auth.type !== "auth" || auth.token !== "tok") return;
+      const text: string = user.message.content;
+      received.push(text);
+      appendFileSync(transcript, `${JSON.stringify({ type: "queue-operation", operation: "enqueue", content: text })}\n`);
+    });
+  });
+  server.listen(socket);
+  return { socket, transcript, received, server };
 }

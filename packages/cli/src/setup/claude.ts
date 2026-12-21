@@ -6,7 +6,9 @@ import { CUE_SKILLS, renderSkill, SKILL_MARKER } from "./skills.js";
 
 /**
  * Claude Code: SessionStart/SessionEnd hooks that register the session for cue
- * messaging, allow rules for the messaging verbs, and cue's skills.
+ * messaging, a UserPromptSubmit hook that reconnects it if its cued lost it (a
+ * restart, or cued started after the session), allow rules for the messaging
+ * verbs, and cue's skills.
  *
  * Scopes follow Claude Code's own: user (`$CLAUDE_CONFIG_DIR`, default
  * `~/.claude`), project (`.claude/settings.json`, shared through git) and local
@@ -17,7 +19,7 @@ import { CUE_SKILLS, renderSkill, SKILL_MARKER } from "./skills.js";
 /** Messaging only: submitting or cancelling jobs starts or stops paid work, so it still asks. */
 export const CLAUDE_ALLOW_RULES: readonly string[] = ["send", "inbox", "ack", "agents", "name", "sent"].map((verb) => `Bash(cue ${verb}:*)`);
 
-const HOOK_EVENTS = { SessionStart: "session-start", SessionEnd: "session-end" } as const;
+const HOOK_EVENTS = { SessionStart: "session-start", SessionEnd: "session-end", UserPromptSubmit: "ensure" } as const;
 
 const HookSchema = z.looseObject({ type: z.string().optional(), command: z.string().optional() });
 const GroupSchema = z.looseObject({ matcher: z.string().optional(), hooks: z.array(HookSchema).optional() });
@@ -29,7 +31,7 @@ type Settings = z.infer<typeof SettingsSchema>;
 
 /** A hook command cue installed: `cue claude-hook ...`, `/path/to/cue claude-hook ...` or `node .../cue.js claude-hook ...`. */
 export function isCueHook(command: string | undefined): boolean {
-  return command !== undefined && /\bcue(\.js)?["']?\s+claude-hook\s+session-(start|end)\b/.test(command);
+  return command !== undefined && /\bcue(\.js)?["']?\s+claude-hook\s+(session-start|session-end|ensure)\b/.test(command);
 }
 
 export function claudeConfigDir(ctx: Pick<SetupContext, "env" | "home">): string {
@@ -167,7 +169,7 @@ export const claudeInstaller: HarnessInstaller = {
         after,
         summary: ctx.remove
           ? "removed cue's hooks and allow rules"
-          : `${installHooks ? "SessionStart and SessionEnd hooks; " : ""}allow ${CLAUDE_ALLOW_RULES.join(", ")}`,
+          : `${installHooks ? "SessionStart, SessionEnd and UserPromptSubmit hooks; " : ""}allow ${CLAUDE_ALLOW_RULES.join(", ")}`,
       });
     }
 

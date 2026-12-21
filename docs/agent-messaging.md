@@ -40,6 +40,14 @@ B's transcript shows the message queued ──► cued marks it acked
 - **Offline agents** keep their messages. They arrive when the session is back. `cue inbox`
   reads them without a live session; reading never acks, so run `cue ack <id>` for each one
   handled.
+- **Restarts.** cued saves its live Claude sessions in `<dataDir>/agent-sessions.json` (mode
+  0600: it holds each session's Claude Code messaging token; never replicated) and restores them
+  when it starts again. A session is restored only if its process is still alive with the same
+  start time, its messaging socket exists, and Claude Code's registry still names that session.
+  A session cued could not restore reconnects by itself: the UserPromptSubmit hook
+  (`cue claude-hook ensure`) runs before each prompt, and any `cue` command run from the session
+  reconnects it first. `cue attach` re-attaches with backoff. So upgrading or restarting cued
+  needs no session restarts.
 - **Security.** Messages are untrusted input to the receiving agent. Claude Code frames them as
   coming from another session (never as the user, and never as approval). cue adds a header
   with the sender's alias and its verified client. Per-client `agents` (aliases it may hold and
@@ -72,7 +80,8 @@ still works.
    ```
 
    `cue setup` merges into the scope's settings without touching anything else:
-   - SessionStart and SessionEnd hooks that run `cue claude-hook`;
+   - SessionStart, SessionEnd and UserPromptSubmit hooks that run `cue claude-hook` (the
+     UserPromptSubmit one reconnects a session cued lost, and prints nothing otherwise);
    - allow rules for the messaging verbs (`cue send`, `inbox`, `ack`, `agents`, `name`, `sent`).
      Job verbs such as `submit` and `cancel` still ask.
 

@@ -13,8 +13,9 @@ import { createProcessController, type ProcessController } from "./process.js";
 import { GATEWAY_NAME, gatewayClient, type GatewayClient, type Signer } from "./protocol.js";
 import { createNotifier } from "./notify.js";
 import { MessagingService } from "./messaging/service.js";
-import { startAgentSocket, type AgentSocket, type SinkFactory } from "./messaging/socket.js";
+import { startAgentSocket, type AgentSocket, type SinkFactory, type SinkSpec } from "./messaging/socket.js";
 import { claudeSinkFactory } from "./messaging/claude.js";
+import { sessionsFile } from "./messaging/sessions-file.js";
 import { ensureDir, errorMessage, poolMap, type Runtime } from "./runtime.js";
 
 /**
@@ -54,6 +55,8 @@ export interface CuedOptions {
   readonly wrapLeases?: (leases: LeaseStore) => LeaseStore;
   /** Builds the sinks of registering sessions (default: Claude Code's inbox socket). */
   readonly agentSinks?: SinkFactory;
+  /** Whether a saved session may be restored at boot (default: the Claude process check). */
+  readonly restorable?: (spec: SinkSpec) => string | null;
   /**
    * The local agent socket path. Default: none, so embedding and tests never
    * touch the home folder; the `cued` binary passes `agentSocketPath(config)`.
@@ -177,7 +180,10 @@ export async function startCued(options: CuedOptions): Promise<Cued> {
     ? localLeaseStore(store)
     : remoteLeaseStore({ store, hub, authority: () => peers.lookup(LEASES_NAME), timeoutMs: config.cluster?.leaseTimeoutMs ?? 5000 });
   const leases = options.wrapLeases ? options.wrapLeases(direct) : direct;
-  const messaging = messagingClient(config) === null ? null : new MessagingService({ store, config, node: config.node.id, now });
+  // Live sessions survive a restart through this file (0600: it holds their messaging tokens).
+  const savedSessions = sessionsFile(join(config.dataDir, "agent-sessions.json"));
+  const messaging =
+    messagingClient(config) === null ? null : new MessagingService({ store, config, node: config.node.id, now, persist: (records) => savedSessions.save(records) });
   const rt: Runtime = {
     config,
     store,
@@ -265,7 +271,15 @@ export async function startCued(options: CuedOptions): Promise<Cued> {
     const path = options.agentSocket;
     if (path !== undefined) {
       try {
-        agentSocket = await startAgentSocket({ path, config, store, messaging, sinks: options.agentSinks ?? claudeSinkFactory(config) });
+        agentSocket = await startAgentSocket({
+          path,
+          config,
+          store,
+          messaging,
+          sinks: options.agentSinks ?? claudeSinkFactory(config),
+          sessionsFile: savedSessions,
+          ...(options.restorable === undefined ? {} : { restorable: options.restorable }),
+        });
       } catch (err) {
         await shutdown();
         throw err;

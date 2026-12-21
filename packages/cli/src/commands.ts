@@ -111,7 +111,7 @@ export function parseCommand(argv: readonly string[]): Command {
       return { kind: "setup", harnesses, scope, dir: values.dir ?? null, dryRun: values["dry-run"], remove: values.remove, force: values.force, command: values.command ?? null };
     }
     case "claude-hook":
-      return id === "session-start" || id === "session-end" ? { kind: "claude-hook", event: id } : { kind: "help" };
+      return id === "session-start" || id === "session-end" || id === "ensure" ? { kind: "claude-hook", event: id } : { kind: "help" };
     default:
       return { kind: "help" };
   }
