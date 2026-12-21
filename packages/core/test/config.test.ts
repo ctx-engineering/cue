@@ -62,7 +62,7 @@ describe("cue.example.yaml", () => {
   it("is a valid config", async () => {
     const { loadConfig } = await import("@cue/core");
     const config = loadConfig(new URL("../../../cue.example.yaml", import.meta.url).pathname);
-    expect(config.pools).toHaveLength(2);
+    expect(config.pools).toHaveLength(3);
     expect(config.isolation.kind).toBe("systemd-scope");
   });
 });

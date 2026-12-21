@@ -30,6 +30,14 @@ pools:
       allowedTools: ["Bash(npm run test:*)", "Bash(git status)"]   # rules that run without asking
       disallowedTools: ["Bash(git push *)"]                        # rules that are always denied
     # onDenial: flag                        # overrides safety.onDenial for this pool
+  - harness: claude
+    account: chrome                          # browser jobs pin "harness": "claude:chrome"
+    concurrency: 1                           # one Chrome extension connection
+    options:
+      chrome: true                           # claude --chrome: Claude in Chrome tools (needs a claude.ai login,
+                                             # Chrome running with the extension, sites approved beforehand)
+      permissionMode: acceptEdits
+      allowedTools: ["mcp__claude-in-chrome"]   # the browser tools run without asking
   - harness: codex
     concurrency: 1
     options:

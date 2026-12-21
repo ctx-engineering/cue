@@ -37,6 +37,19 @@ describe("claude adapter", () => {
     ]);
   });
 
+  it("turns Claude in Chrome on or off before the variadic tool lists", () => {
+    const build = (options: Record<string, unknown>) => {
+      const pool = parseConfig({ pools: [{ harness: "claude", account: "chrome", options }] }).pools[0];
+      if (!pool) throw new Error("no pool");
+      const spec = JobSpecSchema.parse({ prompt: "hello", requester: "bot-a" });
+      return claudeAdapter.build({ jobId: newJobId(), spec, prompt: "hello", workdir: "/tmp", pool, resumeSession: null }).argv.slice(6);
+    };
+    expect(build({ chrome: true, allowedTools: ["mcp__claude-in-chrome"] })).toEqual(["--chrome", "--allowedTools", "mcp__claude-in-chrome"]);
+    expect(build({ chrome: false })).toEqual(["--no-chrome"]);
+    expect(build({})).toEqual([]);
+    expect(() => claudeAdapter.validateOptions?.({ chrome: "yes" })).toThrow();
+  });
+
   it("rejects unknown or malformed options at boot", () => {
     expect(() => claudeAdapter.validateOptions?.({ permissionMode: "acceptEdits", allowedTools: ["Edit"] })).not.toThrow();
     expect(() => claudeAdapter.validateOptions?.({ permisionMode: "acceptEdits" })).toThrow();
