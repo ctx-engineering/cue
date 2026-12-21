@@ -9,6 +9,13 @@ export const ClaudeOptionsSchema = z
      * (see `claude --help`). Passed through as is, so new modes need no cue release.
      */
     permissionMode: z.string().min(1).optional(),
+    /**
+     * Claude in Chrome: `true` adds `--chrome`, `false` adds `--no-chrome`, unset leaves Claude
+     * Code's own setting. Needs Chrome with the extension on the same machine and user, and a
+     * claude.ai login (an API key or setup token keeps Chrome off). Give Chrome jobs their own
+     * pool so ordinary jobs keep starting without it.
+     */
+    chrome: z.boolean().optional(),
     /** `--allowedTools`: tools or rules that run without asking, e.g. `Edit`, `Bash(git *)`. */
     allowedTools: z.array(z.string().min(1)).default([]),
     /** `--disallowedTools`: tools or rules that are always denied. */
@@ -146,6 +153,7 @@ export const claudeAdapter: HarnessAdapter = {
     if (resumeSession !== null) argv.push("--resume", resumeSession);
     if (pool.model !== undefined) argv.push("--model", pool.model);
     if (opts.permissionMode !== undefined) argv.push("--permission-mode", opts.permissionMode);
+    if (opts.chrome !== undefined) argv.push(opts.chrome ? "--chrome" : "--no-chrome");
     // The tool lists are variadic in Claude Code, so they go last: each rule is its own argument
     // (rules may contain spaces or commas) and nothing positional follows them.
     if (opts.allowedTools.length > 0) argv.push("--allowedTools", ...opts.allowedTools);
