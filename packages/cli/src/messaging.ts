@@ -21,7 +21,7 @@ export type MessagingCommand =
   | { readonly kind: "agents"; readonly json: boolean }
   | { readonly kind: "sent"; readonly limit: number; readonly json: boolean }
   | { readonly kind: "attach"; readonly name: string; readonly ack: boolean }
-  | { readonly kind: "claude-hook"; readonly event: "session-start" | "session-end" };
+  | { readonly kind: "claude-hook"; readonly event: "session-start" | "session-end" | "ensure" };
 
 export const MESSAGING_KINDS: ReadonlySet<string> = new Set(["send", "inbox", "ack", "name", "agents", "sent", "attach", "claude-hook"]);
 
@@ -37,11 +37,12 @@ export const MESSAGING_USAGE = `agent messaging (between long-lived sessions; se
   cue agents [--json]           agents, their aliases and whether they are online
   cue sent [-n N] [--json]      messages this session (or client) sent, with their status
   cue attach <name> [--ack]     a session in this terminal: prints messages as they arrive
-  cue claude-hook session-start|session-end
-                                Claude Code SessionStart / SessionEnd hook (reads the hook JSON on stdin)
+  cue claude-hook session-start|session-end|ensure
+                                Claude Code SessionStart / SessionEnd / UserPromptSubmit hook (reads the hook JSON on stdin);
+                                ensure reconnects a session its cued lost (e.g. after a restart) and is silent otherwise
 
-messaging: CUE_AGENT_SOCKET (default ~/.cue/agent.sock, served by a local cued), CUE_SESSION_ID
-            (set for Claude Code sessions by the hook), CUE_AGENT (alias name for this session).
+messaging: CUE_AGENT_SOCKET (default ~/.cue/agent.sock, served by a local cued), CUE_SESSION_ID and
+            CUE_TRANSCRIPT_PATH (set for Claude Code sessions by the hook), CUE_AGENT (alias name for this session).
             Without a local cued, send/inbox/ack/agents/sent go through CUE_SEEDS (inbox and ack need --agent).`;
 
 export interface MessagingIo {
@@ -67,6 +68,9 @@ const Msg = z.looseObject({
 const Msgs = z.array(Msg);
 const AgentView = z.looseObject({ id: z.string(), primary: z.string().nullable(), aliases: z.array(z.string()), online: z.boolean(), node: z.string(), sink: z.string().nullable() });
 const Register = z.object({ agent: AgentView, notices: z.array(z.string()), backlog: z.number() });
+const EnsureReply = z.object({ reconnected: z.boolean(), agent: AgentView.optional(), backlog: z.number().optional() });
+/** The ensure hook runs before every prompt, so it never waits long for cued. */
+const ENSURE_TIMEOUT_MS = 3000;
 const SendReply = z.object({ id: z.string(), toAlias: z.string(), online: z.boolean() });
 
 /** Either the local agent socket (a session's own cued) or the cluster gateway. */
@@ -82,11 +86,11 @@ interface Mailbox {
 
 const socketPath = (env: MessagingIo["env"]) => env["CUE_AGENT_SOCKET"] ?? defaultAgentSocket();
 
-async function localSocket(env: MessagingIo["env"]): Promise<AgentSocketClient | null> {
+async function localSocket(env: MessagingIo["env"], options: { timeoutMs?: number } = {}): Promise<AgentSocketClient | null> {
   const path = socketPath(env);
   if (!existsSync(path)) return null;
   try {
-    return await connectAgentSocket(path);
+    return await connectAgentSocket(path, options);
   } catch (err) {
     if (err instanceof AgentSocketUnavailable) return null;
     throw err;
@@ -98,13 +102,15 @@ async function openMailbox(io: MessagingIo): Promise<Mailbox> {
   const s = session === undefined || session === "" ? {} : { session };
   const sock = await localSocket(io.env);
   if (sock !== null) {
+    await ensureFromEnv(sock, io.env);
+    const request = (method: string, params: Record<string, unknown>) => sock.request(method, params);
     return {
       local: true,
-      send: async (input) => SendReply.parse(await sock.request("send", { ...s, ...input })),
-      inbox: async (q) => Msgs.parse(await sock.request("inbox", { ...s, ...q })),
-      ack: async (input) => z.array(z.string()).parse(await sock.request("ack", { ...s, ...input })),
-      agents: async () => z.array(AgentView).parse(await sock.request("agents", s)),
-      sent: async (limit) => Msgs.parse(await sock.request("sent", { ...s, limit })),
+      send: async (input) => SendReply.parse(await request("send", { ...s, ...input })),
+      inbox: async (q) => Msgs.parse(await request("inbox", { ...s, ...q })),
+      ack: async (input) => z.array(z.string()).parse(await request("ack", { ...s, ...input })),
+      agents: async () => z.array(AgentView).parse(await request("agents", s)),
+      sent: async (limit) => Msgs.parse(await request("sent", { ...s, limit })),
       close: async () => sock.close(),
     };
   }
@@ -122,6 +128,25 @@ async function openMailbox(io: MessagingIo): Promise<Mailbox> {
     sent: async (limit) => Msgs.parse(await gateway.sent({ limit })),
     close,
   };
+}
+
+/**
+ * A command run inside a Claude Code session reconnects that session first if
+ * its cued lost it (restarted without its saved list, or started after the
+ * session). It needs what the SessionStart hook exported; without it, or on any
+ * error, the command just runs. One extra request on the open socket.
+ */
+async function ensureFromEnv(sock: AgentSocketClient, env: MessagingIo["env"]): Promise<void> {
+  const session = env["CUE_SESSION_ID"];
+  const transcript = env["CUE_TRANSCRIPT_PATH"];
+  if (session === undefined || session === "" || transcript === undefined || transcript === "") return;
+  const params = registration(env, { session_id: session, transcript_path: transcript, cwd: process.cwd() });
+  if (params === null) return;
+  try {
+    await sock.request("ensure", params);
+  } catch {
+    // The command itself reports what is wrong.
+  }
 }
 
 function columns(head: readonly string[], rows: readonly (readonly string[])[]): string[] {
@@ -200,6 +225,7 @@ async function rename(command: Extract<MessagingCommand, { kind: "name" }>, io: 
   }
   const sock = await needLocal(io, "name");
   try {
+    await ensureFromEnv(sock, io.env);
     const change = { ...(command.name === null ? {} : { name: command.name }), ...(command.release === null ? {} : { release: command.release }) };
     const view = AgentView.parse(await sock.request(Object.keys(change).length === 0 ? "whoami" : "name", { session, ...change }));
     const others = view.aliases.filter((a) => a !== view.primary);
@@ -210,18 +236,50 @@ async function rename(command: Extract<MessagingCommand, { kind: "name" }>, io: 
   }
 }
 
+/**
+ * A session in this terminal. When cued goes away (a restart, an upgrade), it
+ * keeps trying to attach again, backing off from 0.5 s to 10 s, under the same
+ * session id, so it keeps its agent and gets what arrived meanwhile.
+ */
 async function attach(command: Extract<MessagingCommand, { kind: "attach" }>, io: MessagingIo): Promise<number> {
-  const sock = await needLocal(io, "attach");
   const sessionId = `attach-${command.name}`;
-  const reg = Register.parse(await sock.request("attach", { sessionId, cwd: process.cwd(), name: command.name }));
-  io.err(`attached as ${reg.agent.primary ?? reg.agent.id}${reg.backlog > 0 ? ` (${reg.backlog} waiting)` : ""}; Ctrl-C to stop\n`);
-  for (const n of reg.notices) io.err(`${n}\n`);
-  sock.onMessage((m) => {
-    io.out(`${m.text}\n\n`);
-    if (command.ack) void sock.request("ack", { session: sessionId, ids: [m.message.id] }).catch(() => undefined);
-  });
-  await sock.closed;
-  return 0;
+  let sock = await needLocal(io, "attach");
+  for (let first = true; ; first = false) {
+    let reg: z.infer<typeof Register>;
+    try {
+      reg = Register.parse(await sock.request("attach", { sessionId, cwd: process.cwd(), name: command.name }));
+    } catch (err) {
+      // The first attach reports its error; later ones are part of reconnecting.
+      if (first) throw err;
+      sock.close();
+      sock = await reconnect(io);
+      continue;
+    }
+    const waiting = reg.backlog > 0 ? ` (${reg.backlog} waiting)` : "";
+    io.err(first ? `attached as ${reg.agent.primary ?? reg.agent.id}${waiting}; Ctrl-C to stop\n` : `reconnected as ${reg.agent.primary ?? reg.agent.id}${waiting}\n`);
+    for (const n of reg.notices) io.err(`${n}\n`);
+    const current = sock;
+    current.onMessage((m) => {
+      io.out(`${m.text}\n\n`);
+      if (command.ack) void current.request("ack", { session: sessionId, ids: [m.message.id] }).catch(() => undefined);
+    });
+    await current.closed;
+    io.err("cued went away; reconnecting\n");
+    sock = await reconnect(io);
+  }
+}
+
+/** Waits for the local cued to serve the agent socket again and re-attaches; retries forever. */
+async function reconnect(io: MessagingIo): Promise<AgentSocketClient> {
+  for (let delay = 500; ; delay = Math.min(delay * 2, 10_000)) {
+    await new Promise((r) => setTimeout(r, delay));
+    try {
+      const sock = await localSocket(io.env, { timeoutMs: 5000 });
+      if (sock !== null) return sock;
+    } catch {
+      // Not up yet.
+    }
+  }
 }
 
 // ---- Claude Code hooks ----
@@ -241,14 +299,54 @@ function claudePid(socket: string): number | null {
 }
 
 /**
- * SessionStart: registers the session with the local cued (which then writes
- * messages into Claude Code's own inbox socket), exports CUE_SESSION_ID for the
- * session's shell commands, and prints the context Claude reads. SessionEnd:
- * unregisters it, except after `/clear`, when the same process continues under a
- * new session id and keeps its agent. A hook never fails the session: problems
- * are reported in one line and exit 0.
+ * The `register` / `ensure` params for a Claude Code session: the hook's (or the
+ * environment's) session id, transcript and folder, plus the session's messaging
+ * socket and token from Claude Code's environment. `null` when this Claude Code has
+ * no messaging socket.
  */
-async function claudeHook(event: "session-start" | "session-end", io: MessagingIo): Promise<number> {
+function registration(
+  env: MessagingIo["env"],
+  input: { session_id: string; transcript_path: string; cwd: string; source?: string | undefined },
+): Record<string, unknown> | null {
+  const socket = env["CLAUDE_CODE_MESSAGING_SOCKET"];
+  const token = env["CLAUDE_CODE_MESSAGING_TOKEN"];
+  const pid = socket === undefined ? null : claudePid(socket);
+  if (socket === undefined || token === undefined || token === "" || pid === null) return null;
+  const registryPath = join(env["CLAUDE_CONFIG_DIR"] ?? join(homedir(), ".claude"), "sessions", `${pid}.json`);
+  const registry = readClaudeRegistry(registryPath, { pid, sessionId: input.session_id });
+  const sessionName = userSessionName(registry);
+  const name = env["CUE_AGENT"];
+  return {
+    sessionId: input.session_id,
+    cwd: input.cwd,
+    ...(input.source === undefined ? {} : { source: input.source }),
+    ...(name === undefined || name === "" ? {} : { name }),
+    ...(sessionName === null ? {} : { sessionName }),
+    sink: {
+      kind: "claude",
+      pid,
+      socketPath: socket,
+      token,
+      transcriptPath: input.transcript_path,
+      sessionId: input.session_id,
+      registryPath,
+      ...(registry?.procStart === undefined ? {} : { procStart: registry.procStart }),
+    },
+  };
+}
+
+/**
+ * SessionStart: registers the session with the local cued (which then writes
+ * messages into Claude Code's own inbox socket), exports CUE_SESSION_ID and
+ * CUE_TRANSCRIPT_PATH for the session's shell commands, and prints the context
+ * Claude reads. The exports come first, so a session that starts while cued is
+ * down can still reconnect later. SessionEnd: unregisters it, except after
+ * `/clear`, when the same process continues under a new session id and keeps its
+ * agent. UserPromptSubmit (`ensure`): reconnects the session if its cued lost it,
+ * and prints nothing otherwise, because its output goes into the conversation.
+ * A hook never fails the session: problems are reported in one line and exit 0.
+ */
+async function claudeHook(event: "session-start" | "session-end" | "ensure", io: MessagingIo): Promise<number> {
   let input: z.infer<typeof HookInput>;
   try {
     input = HookInput.parse(JSON.parse(await io.stdin()));
@@ -271,34 +369,23 @@ async function claudeHook(event: "session-start" | "session-end", io: MessagingI
     return 0;
   }
 
-  const socket = env["CLAUDE_CODE_MESSAGING_SOCKET"];
-  const token = env["CLAUDE_CODE_MESSAGING_TOKEN"];
-  const pid = socket === undefined ? null : claudePid(socket);
-  if (socket === undefined || token === undefined || pid === null) {
+  const params = registration(env, input);
+  if (event === "ensure") return ensure(params, io);
+  if (params === null) {
     io.out("cue messaging is off for this session: this Claude Code has no messaging socket.\n");
     return 0;
   }
+  const envFile = env["CLAUDE_ENV_FILE"];
+  if (envFile !== undefined && envFile !== "") {
+    appendFileSync(envFile, `export CUE_SESSION_ID=${JSON.stringify(input.session_id)}\nexport CUE_TRANSCRIPT_PATH=${JSON.stringify(input.transcript_path)}\n`);
+  }
   const sock = await localSocket(env);
   if (sock === null) {
-    io.out(`cue messaging is off for this session: no cued serves ${socketPath(env)}.\n`);
+    io.out(`cue messaging is off for this session: no cued serves ${socketPath(env)}. It reconnects on its own once cued runs.\n`);
     return 0;
   }
   try {
-    const registryPath = join(env["CLAUDE_CONFIG_DIR"] ?? join(homedir(), ".claude"), "sessions", `${pid}.json`);
-    const sessionName = userSessionName(readClaudeRegistry(registryPath, { pid, sessionId: input.session_id }));
-    const name = env["CUE_AGENT"];
-    const reg = Register.parse(
-      await sock.request("register", {
-        sessionId: input.session_id,
-        cwd: input.cwd,
-        ...(input.source === undefined ? {} : { source: input.source }),
-        ...(name === undefined || name === "" ? {} : { name }),
-        ...(sessionName === null ? {} : { sessionName }),
-        sink: { kind: "claude", pid, socketPath: socket, token, transcriptPath: input.transcript_path, sessionId: input.session_id, registryPath },
-      }),
-    );
-    const envFile = env["CLAUDE_ENV_FILE"];
-    if (envFile !== undefined && envFile !== "") appendFileSync(envFile, `export CUE_SESSION_ID=${JSON.stringify(input.session_id)}\n`);
+    const reg = Register.parse(await sock.request("register", params));
     const me = reg.agent.primary ?? reg.agent.id;
     const others = reg.agent.aliases.filter((a) => a !== me);
     io.out(
@@ -316,6 +403,30 @@ async function claudeHook(event: "session-start" | "session-end", io: MessagingI
     );
   } catch (err) {
     io.out(`cue messaging is off for this session: ${err instanceof Error ? err.message : String(err)}\n`);
+  } finally {
+    sock.close();
+  }
+  return 0;
+}
+
+/** Reconnect check, run on every prompt: local socket only, short timeout, silent unless it reconnected. */
+async function ensure(params: Record<string, unknown> | null, io: MessagingIo): Promise<number> {
+  if (params === null) return 0;
+  let sock: AgentSocketClient | null;
+  try {
+    sock = await localSocket(io.env, { timeoutMs: ENSURE_TIMEOUT_MS });
+  } catch {
+    return 0;
+  }
+  if (sock === null) return 0;
+  try {
+    const r = EnsureReply.parse(await sock.request("ensure", params));
+    if (r.reconnected && r.agent !== undefined) {
+      const waiting = r.backlog !== undefined && r.backlog > 0 ? `; ${r.backlog} waiting message(s) are being delivered` : "";
+      io.out(`cue messaging: reconnected this session as ${r.agent.primary ?? r.agent.id}${waiting}.\n`);
+    }
+  } catch (err) {
+    io.err(`cue claude-hook ensure: ${err instanceof Error ? err.message : String(err)}\n`);
   } finally {
     sock.close();
   }

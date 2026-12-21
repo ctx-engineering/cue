@@ -61,6 +61,7 @@ describe("cue setup for Claude Code", () => {
         ...other.hooks,
         SessionStart: [...other.hooks.SessionStart, { hooks: [{ type: "command", command: "cue claude-hook session-start" }] }],
         SessionEnd: [{ hooks: [{ type: "command", command: "cue claude-hook session-end" }] }],
+        UserPromptSubmit: [{ hooks: [{ type: "command", command: "cue claude-hook ensure" }] }],
       },
       permissions: { allow: ["Bash(git status)", ...CLAUDE_ALLOW_RULES], deny: ["Read(.env)"] },
     });
@@ -171,9 +172,27 @@ describe("cue setup for Claude Code", () => {
     expect(start.match(/claude-hook session-start/g)).toHaveLength(1);
   });
 
+  it("adds the UserPromptSubmit hook to an install from before it existed", () => {
+    const old = {
+      hooks: {
+        SessionStart: [{ hooks: [{ type: "command", command: "cue claude-hook session-start" }] }],
+        SessionEnd: [{ hooks: [{ type: "command", command: "cue claude-hook session-end" }] }],
+      },
+      permissions: { allow: [...CLAUDE_ALLOW_RULES] },
+    };
+    writeFileSync(join(config, "settings.json"), JSON.stringify(old));
+    expect(setup([])).toBe(0);
+    expect(err).toBe("");
+    expect(json(join(config, "settings.json"))["hooks"]).toEqual({
+      ...old.hooks,
+      UserPromptSubmit: [{ hooks: [{ type: "command", command: "cue claude-hook ensure" }] }],
+    });
+  });
+
   it("recognises cue's own hook commands only", () => {
     expect(isCueHook("cue claude-hook session-start")).toBe(true);
     expect(isCueHook("/usr/local/bin/cue claude-hook session-end")).toBe(true);
+    expect(isCueHook("cue claude-hook ensure")).toBe(true);
     expect(isCueHook('"/opt/my apps/cue/bin/cue.js" claude-hook session-start')).toBe(true);
     expect(isCueHook("djournal hook session-start")).toBe(false);
     expect(isCueHook("rescue claude-hook session-start")).toBe(false);

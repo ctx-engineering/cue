@@ -102,8 +102,9 @@ several sessions share a folder.
 
 ## When it doesn't work
 
-- "session is not registered": \`CUE_SESSION_ID\` is not set in this shell, or the
-  session started before cued. Ask the user to restart the session.
+- "session is not registered": \`CUE_SESSION_ID\` is not set in this shell. Sessions
+  reconnect by themselves after a cued restart (on the next prompt or cue command);
+  if this persists, ask the user to restart the session.
 - "no cued serves ...": the local daemon is not running. Tell the user; don't
   start daemons yourself.
 - More: \`cue help\`, and docs/agent-messaging.md in the cue repository.
@@ -252,6 +253,10 @@ Points to check:
 - **Hooks in two scopes register each session twice.** setup refuses this unless
   you pass \`--force\`.
 - **Restart sessions after setup.** Hooks and skills load when a session starts.
+  Restarting cued itself needs no session restarts: it restores the sessions it
+  saved, and sessions with the UserPromptSubmit hook reconnect on their next prompt.
+  Re-run \`cue setup\` after upgrading so each Claude config dir gets the
+  UserPromptSubmit hook.
 
 ## Run cued
 

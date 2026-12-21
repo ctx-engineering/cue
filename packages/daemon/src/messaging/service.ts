@@ -15,6 +15,7 @@ import {
 import { AliasTakenError, type AgentRecord, type HistoryStore, type MessageRecord } from "@cue/store";
 import { GatewayError, type Caller } from "../auth.js";
 import { renderMessage, type SessionSink } from "./sink.js";
+import type { SessionRecord } from "./sessions-file.js";
 
 /**
  * Who is calling the messaging service: the authenticated caller (for verbs and
@@ -96,6 +97,8 @@ interface Session {
   userName: string | null;
   /** A delivery is in flight. */
   busy: boolean;
+  /** What restores the session after a cued restart; `null` for sinks that reconnect by themselves. */
+  readonly record: SessionRecord | null;
 }
 
 export interface MessagingServiceOptions {
@@ -105,12 +108,19 @@ export interface MessagingServiceOptions {
   readonly now: () => number;
   /** Logs one line (default: stderr). */
   readonly log?: (line: string) => void;
+  /**
+   * Called with every restorable session whenever the set changes, so a restarted cued can
+   * bring them back (see `sessionsFile`). Not called once the service is closed: shutting
+   * down keeps the last set.
+   */
+  readonly persist?: (records: readonly SessionRecord[]) => void;
 }
 
 /**
  * Agent messaging on one node: registers sessions, names them, stores and
  * delivers messages, retries, and answers inbox reads. Every state change is
- * a store write (history rows); the sessions and retry times are memory only.
+ * a store write (history rows). Retry times are memory only; the live sessions
+ * are memory plus, through `persist`, a local file that a restart restores.
  * Calls are synchronous apart from deliveries, which run in the background,
  * one at a time per session, in message order.
  */
@@ -128,6 +138,7 @@ export class MessagingService {
    */
   private readonly retryAt = new Map<MessageId, { readonly at: number; readonly blocking: boolean }>();
   private closed = false;
+  private readonly persist: ((records: readonly SessionRecord[]) => void) | null;
 
   constructor(options: MessagingServiceOptions) {
     this.store = options.store;
@@ -135,6 +146,23 @@ export class MessagingService {
     this.node = options.node;
     this.now = options.now;
     this.log = options.log ?? ((line) => process.stderr.write(`cued messaging: ${line}\n`));
+    this.persist = options.persist ?? null;
+  }
+
+  /** Hands the restorable sessions to `persist`. A failure is logged: messaging goes on without it. */
+  saveSessions(): void {
+    if (this.closed || this.persist === null) return;
+    try {
+      this.persist([...this.sessions.values()].flatMap((s) => (s.record === null ? [] : [s.record])));
+    } catch (err) {
+      this.log(`could not save the session list: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /** Whether a live session has this id (the `ensure` check). */
+  isLive(sessionId: string): boolean {
+    for (const s of this.sessions.values()) if (s.sessionId === sessionId && s.sink.alive()) return true;
+    return false;
   }
 
   private get limits() {
@@ -169,7 +197,7 @@ export class MessagingService {
    * has none, adds the explicit or user-given name as its primary alias, then
    * attaches `sink` and delivers the backlog.
    */
-  register(p: Principal, input: RegisterInput, sink: SessionSink): RegisterReply {
+  register(p: Principal, input: RegisterInput, sink: SessionSink, record: SessionRecord | null = null): RegisterReply {
     this.requireVerb(p, "receive");
     if (p.client === null) throw new GatewayError("registering a session needs a client to act as (messaging.client)");
     const client = p.client;
@@ -201,7 +229,8 @@ export class MessagingService {
 
     const previous = this.sessions.get(agent.id);
     if (previous && previous.sink !== sink) previous.sink.close();
-    this.sessions.set(agent.id, { sessionId: input.sessionId, agentId: agent.id, sink, principal: p, pid: input.pid ?? null, userName: input.sessionName ?? null, busy: false });
+    this.sessions.set(agent.id, { sessionId: input.sessionId, agentId: agent.id, sink, principal: p, pid: input.pid ?? null, userName: input.sessionName ?? null, busy: false, record });
+    this.saveSessions();
     const backlog = this.store.unacked(agent.id).length;
     // A new session gets every unacked message now, not after the retry delay.
     for (const m of this.store.unacked(agent.id)) this.retryAt.delete(m.id);
@@ -248,6 +277,7 @@ export class MessagingService {
         this.sessions.delete(agentId);
       }
     }
+    this.saveSessions();
   }
 
   /** The registered session's agent, for calls that come from it. */
@@ -369,16 +399,19 @@ export class MessagingService {
 
   /** Runs every due delivery and drops sessions whose sink is gone. Called on a timer. */
   tick(): void {
+    let dropped = false;
     for (const [agentId, s] of this.sessions) {
       if (!s.busy && !s.sink.alive()) {
         this.log(`session ${s.sessionId} is gone`);
         s.sink.close();
         this.sessions.delete(agentId);
+        dropped = true;
         continue;
       }
       this.followRename(s);
       this.pump(agentId);
     }
+    if (dropped) this.saveSessions();
   }
 
   /**
@@ -454,6 +487,7 @@ export class MessagingService {
         if (this.sessions.get(s.agentId) === s) {
           s.sink.close();
           this.sessions.delete(s.agentId);
+          this.saveSessions();
         }
         return;
     }
@@ -477,6 +511,7 @@ export class MessagingService {
     return { id: a.id, client: a.client, primary: a.primary, aliases: a.aliases, node: a.node, online: s !== undefined, sink: s?.sink.kind ?? null, lastSeen: a.lastSeen };
   }
 
+  /** Stops delivering. The saved session list stays as it was, for the next start to restore. */
   close(): void {
     this.closed = true;
     for (const s of this.sessions.values()) s.sink.close();

@@ -3,7 +3,8 @@ import { connect } from "node:net";
 import { z } from "zod";
 import type { CueConfig } from "@cue/core";
 import type { MessageRecord } from "@cue/store";
-import type { SinkFactory, SinkSpec } from "./socket.js";
+import type { SinkFactory } from "./socket.js";
+import type { SinkSpec } from "./sink-spec.js";
 import type { DeliveryOutcome, SessionSink } from "./sink.js";
 
 /**
@@ -30,6 +31,8 @@ export const ClaudeRegistrySchema = z.object({
   version: z.string(),
   name: z.string().optional(),
   nameSource: z.string().optional(),
+  /** The process start time (clock ticks since boot on Linux); tells a reused pid apart. */
+  procStart: z.union([z.string(), z.number()]).transform(String).optional(),
 });
 export type ClaudeRegistry = z.infer<typeof ClaudeRegistrySchema>;
 
@@ -64,6 +67,31 @@ export function readClaudeRegistry(path: string, expect: { pid: number; sessionI
   const r = parsed.data;
   if (r.pid !== expect.pid || r.sessionId !== expect.sessionId || !versionAtLeast(r.version, CLAUDE_MIN_VERSION)) return null;
   return r;
+}
+
+/**
+ * Why a saved Claude session cannot be restored after a cued restart, or `null` when it can:
+ * its process is alive, its messaging socket exists, and Claude Code's registry file (when
+ * there is one) still names this pid, this session and the same process start time. A pid
+ * reused by another process, a session cleared or resumed under a new id while cued was down,
+ * or a process that exited all fail here; those sessions register again from their hooks.
+ */
+export function unrestorableReason(spec: Extract<SinkSpec, { kind: "claude" }>): string | null {
+  if (!pidAlive(spec.pid)) return `process ${spec.pid} has exited`;
+  if (!existsSync(spec.socketPath)) return `its messaging socket ${spec.socketPath} is gone`;
+  if (spec.registryPath === undefined || !existsSync(spec.registryPath)) return null;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(spec.registryPath, "utf8"));
+  } catch {
+    return null;
+  }
+  const r = ClaudeRegistrySchema.partial().safeParse(raw);
+  if (!r.success) return null;
+  if (r.data.pid !== undefined && r.data.pid !== spec.pid) return `the registry ${spec.registryPath} names another process`;
+  if (r.data.sessionId !== undefined && r.data.sessionId !== spec.sessionId) return `process ${spec.pid} now runs session ${r.data.sessionId}`;
+  if (spec.procStart !== undefined && r.data.procStart !== undefined && r.data.procStart !== spec.procStart) return `pid ${spec.pid} belongs to a newer process`;
+  return null;
 }
 
 /** A name the user gave the session (`/rename`, `--name`); the automatic ones change and are ignored. */

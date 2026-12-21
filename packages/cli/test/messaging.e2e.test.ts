@@ -1,49 +1,10 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:net";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
-import { buildAll, CUE, runCue, startDaemon, type Daemon, type Run } from "./support.js";
-
-async function waitFor<T>(fn: () => T | undefined | Promise<T | undefined>, timeoutMs = 10_000, label = "condition"): Promise<T> {
-  const until = Date.now() + timeoutMs;
-  for (;;) {
-    const v = await fn();
-    if (v !== undefined) return v;
-    if (Date.now() > until) throw new Error(`timed out waiting for ${label}`);
-    await new Promise((r) => setTimeout(r, 50));
-  }
-}
-
-/**
- * A stand-in for a Claude Code session: a Unix socket named `<pid>.sock` (this
- * test process is the "Claude" pid) that takes the auth and user lines and, like
- * Claude Code, writes a queue-operation enqueue line to the transcript.
- */
-function fakeClaude(dir: string): { socket: string; transcript: string; received: string[]; server: Server } {
-  const socket = join(dir, `${process.pid}.sock`);
-  const transcript = join(dir, "transcript.jsonl");
-  writeFileSync(transcript, `${JSON.stringify({ type: "system", subtype: "init" })}\n`);
-  const received: string[] = [];
-  const server = createServer((conn) => {
-    let buf = "";
-    conn.setEncoding("utf8");
-    conn.on("data", (d: string) => {
-      buf += d;
-    });
-    conn.on("end", () => {
-      const [auth, user] = buf.trim().split("\n").map((l) => JSON.parse(l));
-      if (auth.type !== "auth" || auth.token !== "tok") return;
-      const text: string = user.message.content;
-      received.push(text);
-      appendFileSync(transcript, `${JSON.stringify({ type: "queue-operation", operation: "enqueue", content: text })}\n`);
-    });
-  });
-  server.listen(socket);
-  return { socket, transcript, received, server };
-}
+import { buildAll, CUE, fakeClaude, runCue, startDaemon, waitFor, type Daemon, type Run } from "./support.js";
 
 describe("cue agent messaging against a real cued", () => {
   let daemon: Daemon;
@@ -103,7 +64,7 @@ describe("cue agent messaging against a real cued", () => {
     const start = await cue(["claude-hook", "session-start"], hookEnv, hookInput());
     expect(start.code).toBe(0);
     expect(start.stdout).toContain("this session is the agent cli-test-node/planner.");
-    expect(readFileSync(envFile, "utf8")).toBe('export CUE_SESSION_ID="sess-1"\n');
+    expect(readFileSync(envFile, "utf8")).toBe(`export CUE_SESSION_ID="sess-1"\nexport CUE_TRANSCRIPT_PATH=${JSON.stringify(claude.transcript)}\n`);
 
     const sent = await cue(["send", "cli-test-node/planner", "please review"]);
     const id = sent.stdout.split(" ")[0] ?? "";

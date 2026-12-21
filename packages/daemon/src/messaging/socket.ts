@@ -9,30 +9,15 @@ import { GatewayError, type Caller } from "../auth.js";
 import { errorMessage } from "../runtime.js";
 import { AckInputSchema, InboxQuerySchema, RegisterInputSchema, SendInputSchema, type MessagingService, type Principal } from "./service.js";
 import type { DeliveryOutcome, SessionSink } from "./sink.js";
+import { readClaudeRegistry, unrestorableReason, userSessionName } from "./claude.js";
+import { SinkSpecSchema, type SinkSpec } from "./sink-spec.js";
+import type { SessionRecord, SessionsFile } from "./sessions-file.js";
 
 export function agentSocketPath(config: CueConfig): string {
   return config.messaging.socket ?? defaultAgentSocket();
 }
 
-/** How a registering harness session receives messages. */
-export const SinkSpecSchema = z.discriminatedUnion("kind", [
-  z.object({
-    kind: z.literal("claude"),
-    /** The Claude Code process; the session is gone when it exits. */
-    pid: z.number().int().positive(),
-    /** `CLAUDE_CODE_MESSAGING_SOCKET`. */
-    socketPath: z.string().min(1),
-    /** `CLAUDE_CODE_MESSAGING_TOKEN`. */
-    token: z.string().min(1),
-    /** The session transcript; its enqueue line is the ack. */
-    transcriptPath: z.string().min(1),
-    /** The Claude Code session id (as in the registry file). */
-    sessionId: z.string().min(1),
-    /** Claude Code's registry file for this process, for user-given names; optional. */
-    registryPath: z.string().min(1).optional(),
-  }),
-]);
-export type SinkSpec = z.infer<typeof SinkSpecSchema>;
+export { SinkSpecSchema, type SinkSpec } from "./sink-spec.js";
 
 /** Builds the sink for a `register` call (the Claude socket sink in production, fakes in tests). */
 export type SinkFactory = (spec: SinkSpec) => SessionSink;
@@ -46,6 +31,14 @@ export interface AgentSocketOptions {
   readonly store: HistoryStore;
   readonly messaging: MessagingService;
   readonly sinks: SinkFactory;
+  /** The saved sessions to restore before serving (the service saves them; see `persist`). */
+  readonly sessionsFile?: SessionsFile;
+  /** Why a saved session cannot be restored, or `null`. Default: `unrestorableReason` for Claude sinks. */
+  readonly restorable?: (spec: SinkSpec) => string | null;
+  /** The user-given name of a restored session, read fresh (default: from Claude Code's registry). */
+  readonly sessionName?: (spec: SinkSpec) => string | null;
+  /** Logs one line (default: stderr). */
+  readonly log?: (line: string) => void;
 }
 
 export interface AgentSocket {
@@ -69,7 +62,9 @@ export async function startAgentSocket(options: AgentSocketOptions): Promise<Age
   const clientConfig = config.clients[client];
   const caller: Caller = clientConfig === undefined ? { kind: "open" } : { kind: "client", name: client, config: clientConfig };
 
+  const log = options.log ?? ((line: string) => process.stderr.write(`cued messaging: ${line}\n`));
   await claimPath(path);
+  if (options.sessionsFile !== undefined) restore(options.sessionsFile);
   const connections = new Set<Socket>();
   const server: Server = createServer((conn) => {
     connections.add(conn);
@@ -114,9 +109,15 @@ export async function startAgentSocket(options: AgentSocketOptions): Promise<Age
     switch (method) {
       case "ping":
         return { pong: true, client };
-      case "register": {
+      case "register":
+        return register(RegisterInputSchema.extend({ sink: SinkSpecSchema }).parse(p));
+      case "ensure": {
+        // A session's own check, on every prompt and before its cue commands: cheap when it is
+        // live, a full register when cued lost it (a restart without a saved list, a session
+        // that started while cued was down).
         const input = RegisterInputSchema.extend({ sink: SinkSpecSchema }).parse(p);
-        return messaging.register(principal(undefined), { ...input, pid: input.pid ?? input.sink.pid }, options.sinks(input.sink));
+        if (messaging.isLive(input.sessionId)) return { reconnected: false };
+        return { reconnected: true, ...register(input) };
       }
       case "attach": {
         // The connection itself is the sink: messages are pushed to it and acked with `ack`.
@@ -166,6 +167,42 @@ export async function startAgentSocket(options: AgentSocketOptions): Promise<Age
       default:
         throw new GatewayError(`unknown method ${method}`);
     }
+  }
+
+  function register(input: z.infer<typeof RegisterInputSchema> & { sink: SinkSpec }) {
+    const { sink, ...rest } = input;
+    const record: SessionRecord = { sessionId: rest.sessionId, cwd: rest.cwd, spec: sink };
+    return messaging.register(principal(undefined), { ...rest, pid: rest.pid ?? sink.pid }, options.sinks(sink), record);
+  }
+
+  /**
+   * Re-registers the sessions saved before the last stop. Each keeps its agent (found by
+   * session id), so no alias changes, and gets its backlog at once. Sessions that cannot be
+   * restored are dropped from the list; they register again from their own hooks.
+   */
+  function restore(file: SessionsFile): void {
+    const { records, problems } = file.load();
+    for (const p of problems) log(p);
+    const restorable = options.restorable ?? ((spec: SinkSpec) => unrestorableReason(spec));
+    const nameOf = options.sessionName ?? ((spec: SinkSpec) => (spec.registryPath === undefined ? null : userSessionName(readClaudeRegistry(spec.registryPath, { pid: spec.pid, sessionId: spec.sessionId }))));
+    let restored = 0;
+    for (const r of records) {
+      const reason = restorable(r.spec);
+      if (reason !== null) {
+        log(`not restoring session ${r.sessionId}: ${reason}`);
+        continue;
+      }
+      try {
+        const name = nameOf(r.spec);
+        messaging.register(principal(undefined), { sessionId: r.sessionId, cwd: r.cwd, pid: r.spec.pid, ...(name === null ? {} : { sessionName: name }) }, options.sinks(r.spec), r);
+        restored++;
+      } catch (err) {
+        log(`not restoring session ${r.sessionId}: ${errorMessage(err)}`);
+      }
+    }
+    if (records.length > 0) log(`restored ${restored} of ${records.length} saved session(s)`);
+    // Writes the file again even when nothing came back, so dropped records do not linger.
+    messaging.saveSessions();
   }
 
   function handle(conn: Socket, line: string): void {
