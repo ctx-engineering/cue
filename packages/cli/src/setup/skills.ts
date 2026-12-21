@@ -194,7 +194,13 @@ npm view @ctx-engineering/cue version               # latest on npm (add --prefe
 echo "\${CLAUDE_CONFIG_DIR:-$HOME/.claude}"          # which Claude instance this session belongs to
 cue setup --dry-run                                 # what setup would change; writes nothing
 ls -l ~/.cue/agent.sock; cue agents                 # is a local cued serving messaging?
+claude --version                                    # messaging needs Claude Code >= 2.1.348
 \`\`\`
+
+On another machine, run the same checks over SSH. A non-interactive SSH shell
+does not read the login profile, so version managers such as nvm are not
+loaded. Source them first, for example \`. ~/.nvm/nvm.sh\`, or use absolute
+paths. Read the config and service files there before proposing changes.
 
 ## Install or upgrade
 
@@ -205,6 +211,15 @@ cue setup                                           # again after every upgrade:
 
 If \`which -a cue\` lists more than one, the first one wins. Upgrade or remove the
 older one, or the hooks keep running it.
+
+After an upgrade:
+
+- **Restart cued.** A running cued keeps its old code until it restarts. Run
+  \`cued --check\` on the existing config with the new version first: newer
+  versions can reject settings that older ones accepted. The data folder is
+  kept and opens with the new version.
+- **Upgrade Claude Code too** if it is older than 2.1.348, with \`claude update\`
+  or the way it was installed. Older versions can't receive messages.
 
 ## Wire a coding agent: cue setup
 
@@ -302,7 +317,16 @@ commands, and \`WantedBy=default.target\`.
 
 On macOS, use a LaunchAgent: absolute paths to node and cued, \`KeepAlive\`,
 and \`CUE_COOKIE\` in \`EnvironmentVariables\`. That puts the cookie in the plist,
-so make it mode 0600.
+so make it mode 0600. Alternatively, point \`ProgramArguments\` at a small
+wrapper script (mode 0700) that sets PATH, reads the cookie from a 0600 file
+and runs cued. launchd does not read the shell profile. Restart it with
+\`launchctl kickstart -k gui/$(id -u)/<label>\`, and check it with
+\`launchctl print gui/$(id -u)/<label>\` and the log files the plist names.
+
+On macOS, the Claude login is in the login Keychain. An SSH session can't open
+the Keychain, so \`claude -p\` over SSH says "Not logged in". A LaunchAgent in the
+user's GUI session can open it. To test the pool, submit a pinned job; running
+\`claude\` over SSH tells you nothing about whether jobs will work.
 
 ## Pools: which machine runs which jobs
 
@@ -355,10 +379,26 @@ One node, the **hub**, grants the job leases.
 - **Choose the hub carefully.** Pick an always-on machine. The hub does not fail
   over: while it is down, nothing new starts. Running jobs survive an outage
   shorter than \`limits.leaseTtlSec\` (30 s).
-- **Use one config with one per-node difference.** Every node's \`cue.yaml\` has
+- **Use one config with a small per-node part.** Every node's \`cue.yaml\` has
   the same \`cluster\`, \`pools\`, \`routing\`, \`lanes\`, \`limits\` and
-  \`clients\`. Only \`node\` (and \`dataDir\`) differ. Keep the copies in sync: a
-  node with an older copy routes and leases differently.
+  \`clients\`. Only \`node\`, \`dataDir\` and \`messaging\` differ. Keep the copies
+  in sync: a node with an older copy routes and leases differently. Write the
+  shared part once, add each node's header to it, and run \`cued --check\` on
+  every result before you install any of them.
+- **Use one cookie for the whole cluster.** Daemons that were set up separately
+  each have their own. Pick one, copy it over SSH into every node's env file and
+  every CLI client's settings, and never print it. To check that two copies
+  match without showing them, compare the files, for example
+  \`cmp <(ssh host cat ~/.cue/cued.env) ~/.cue/cued.env\`.
+- **Clients apply to every node, and so does messaging.** Once \`clients\` is
+  set, every node that hosts agent sessions needs \`messaging.client\`;
+  without it, messaging on that node turns off. Give each host its own client
+  for its sessions, named after the host, so aliases read \`<host>/<name>\`.
+  Create its key with \`cue keygen\` on that host and grant it \`send\`,
+  \`receive\` and \`sent\`. No two clients may share a public key.
+- **Daemons that already run can join.** Their history is kept and copied to
+  the other nodes. A node set up for messaging only usually binds 127.0.0.1;
+  move it to its VPN address (step 3) before it joins.
 
 To add a machine:
 
@@ -385,7 +425,11 @@ To add a machine:
    - Open TCP \`port\` and \`port+1\`, and UDP \`port+2\` (default 47100-47102),
      between the nodes only.
    - Never expose these ports to the internet; a VPN such as Tailscale or
-     WireGuard is the easy way.
+     WireGuard is the easy way. Bind to the VPN address rather than 0.0.0.0
+     where you can, and open the ports on the VPN interface only, for example
+     with ufw:
+     \`ufw allow in on tailscale0 to any port 47100:47101 proto tcp\` and
+     \`ufw allow in on tailscale0 to any port 47102 proto udp\`.
 4. **Check every node.** Run \`cued --check\` on each with its own copy. Then
    restart the existing nodes, hub first, and start the new one.
 5. **Verify.** On the new node's log, look for \`node <id> up\`. Then run
@@ -425,7 +469,11 @@ messaging:
 Job commands (\`cue submit\`, \`status\` and so on) need the cluster's details in
 their environment:
 
-- \`CUE_SEEDS\`: the value cued printed, \`host:port+2\`.
+- \`CUE_SEEDS\`: the value cued printed, \`host:port+2\`. In a cluster, list
+  several, separated by commas, with this machine's own node first:
+  \`CUE_SEEDS=<this node>:47102,<other node>:47102\`. The CLI prefers daemons it
+  reached through a seed. With only another machine's address, job commands
+  stop working whenever that machine is down.
 - \`CUE_COOKIE\`: \`set -a; . ~/.cue/cued.env; set +a\` loads it without printing it.
 - With clients: \`CUE_CLIENT\` and \`CUE_KEY_FILE\`.
 
@@ -444,7 +492,8 @@ Messaging commands use the local socket instead, and need none of these.
 | \`CUE_COOKIE (at least 16 characters) is required\` | cued started without the cookie in its environment. |
 | cued stops with "another daemon uses this node id ..." | Two machines share a \`node.id\`, or this data folder was lost or restored. Give this daemon a new \`node.id\` and move its pools. |
 | cued refuses its config at start | Run \`cued --check cue.yaml\` for the reason, fix it, check again. |
-| Job commands time out | Check \`CUE_SEEDS\` (gossip port = \`node.port + 2\`, UDP), \`CUE_COOKIE\`, and the firewall. |
+| Job commands time out | Check \`CUE_SEEDS\` (gossip port = \`node.port + 2\`, UDP), \`CUE_COOKIE\`, and the firewall. If they fail only while another machine is off, \`CUE_SEEDS\` names only that machine: put this node's address first. |
+| \`claude -p\` over SSH says "Not logged in" (macOS) | The login is in the Keychain, which SSH sessions can't open. Jobs from a LaunchAgent still work; test with a pinned job. |
 
 ## Remove
 
