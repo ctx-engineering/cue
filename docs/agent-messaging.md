@@ -53,10 +53,9 @@ one right after its current turn. A zero exit is the ack.
   A session cued could not restore reconnects by itself: the UserPromptSubmit hook
   (`cue claude-hook ensure`) runs before each prompt, and any `cue` command run from the session
   reconnects it first. `cue attach` re-attaches with backoff. So upgrading or restarting cued
-  needs no session restarts. Codex sessions are restored while their thread file and the codex
-  binary exist; `cue codex-hook ensure` reconnects them the same way. A Codex that exits fires
-  SessionEnd for each thread, which takes the agent offline; one that crashes stays online, and
-  its messages wait in the thread until it is resumed (`codex resume`).
+  needs no session restarts. Codex sessions are not restored: cue cannot tell an open Codex
+  thread from one whose Codex exited while cued was down. They reconnect on their next prompt
+  (`cue codex-hook ensure`) or cue command, and their messages wait in cue's mailbox until then.
 - **Security.** Messages are untrusted input to the receiving agent. Claude Code frames them as
   coming from another session (never as the user, and never as approval). Codex shows them as a
   user turn; cue's UserPromptSubmit hook adds a note to that turn saying it is a peer message

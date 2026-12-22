@@ -99,11 +99,21 @@ const socketPath = (env: MessagingIo["env"]) => env["CUE_AGENT_SOCKET"] ?? defau
  * the thread id wins; the Claude hook unsets CODEX_THREAD_ID for the opposite nesting.
  */
 export function sessionFromEnv(env: MessagingIo["env"]): string | undefined {
-  for (const key of ["CODEX_THREAD_ID", "CUE_SESSION_ID"]) {
-    const v = env[key];
-    if (v !== undefined && v !== "") return v;
-  }
-  return undefined;
+  const thread = env["CODEX_THREAD_ID"];
+  if (thread !== undefined && thread !== "") return codexMessagingThread(env, thread) ? thread : undefined;
+  const session = env["CUE_SESSION_ID"];
+  return session === undefined || session === "" ? undefined : session;
+}
+
+/**
+ * Whether a Codex thread takes part in messaging: not a `codex exec` thread (exec never reads
+ * queued messages) and not a cue job. Such a thread sends as the plain client, unregistered.
+ */
+function codexMessagingThread(env: MessagingIo["env"], thread: string): boolean {
+  const job = env["CUE_JOB_ID"];
+  if (job !== undefined && job !== "") return false;
+  const file = codexThreadFile(env, thread);
+  return file === null || codexInteractive(file);
 }
 
 async function localSocket(env: MessagingIo["env"], options: { timeoutMs?: number } = {}): Promise<AgentSocketClient | null> {
@@ -160,8 +170,9 @@ async function ensureFromEnv(sock: AgentSocketClient, env: MessagingIo["env"]): 
   let params: Record<string, unknown> | null;
   const thread = env["CODEX_THREAD_ID"];
   if (thread !== undefined && thread !== "") {
+    // codex exec threads never read queued messages, so a cue command from one must not register it.
     const file = codexThreadFile(env, thread);
-    params = file === null ? null : codexRegistration(env, { session_id: thread, transcript_path: file, cwd: process.cwd() });
+    params = file === null || !codexMessagingThread(env, thread) ? null : codexRegistration(env, { session_id: thread, transcript_path: file, cwd: process.cwd() });
   } else {
     const session = env["CUE_SESSION_ID"];
     const transcript = env["CUE_TRANSCRIPT_PATH"];

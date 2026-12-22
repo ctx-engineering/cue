@@ -1,5 +1,4 @@
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
 import type { MessageRecord } from "@cue/store";
 import type { SinkSpec } from "./sink-spec.js";
 import type { DeliveryOutcome, SessionSink } from "./sink.js";
@@ -26,11 +25,15 @@ type CodexSpec = Extract<SinkSpec, { kind: "codex" }>;
  */
 export const CODEX_INLINE_LIMIT = 96 * 1024;
 
-/** Why a saved Codex session cannot be restored after a cued restart, or `null` when it can. */
-export function codexUnrestorableReason(spec: CodexSpec): string | null {
-  if (!existsSync(spec.bin)) return `its codex binary ${spec.bin} is gone`;
-  if (!existsSync(spec.transcriptPath)) return `its thread file ${spec.transcriptPath} is gone`;
-  return null;
+/**
+ * Codex sessions are never restored after a cued restart. cue cannot tell whether a thread is
+ * still open (no process to check), and a Codex that exited while cued was down could not
+ * unregister: restoring it would ack every later message into a thread nobody reads. A live
+ * session re-registers on its next prompt or cue command (`ensure`); until then its messages
+ * wait in cue's mailbox.
+ */
+export function codexUnrestorableReason(_spec: CodexSpec): string {
+  return "Codex sessions reconnect on their next prompt or cue command";
 }
 
 function queue(spec: CodexSpec, text: string, timeoutMs: number): Promise<{ code: number | string | null; stderr: string }> {

@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
@@ -114,25 +114,36 @@ describe("Codex sessions against a real cued", () => {
     expect(inbox.stdout).toContain(id);
   });
 
-  it("survives a cued restart: restored from the saved list, or reconnected by the next prompt", async () => {
+  it("after a cued restart, reconnects on the next prompt or cue command, not before", async () => {
     await start("th-keep", "/work/badger");
-    const saved = () => SavedFile.parse(JSON.parse(readFileSync(join(daemon.dir, "data", "agent-sessions.json"), "utf8"))).sessions.map((s) => s.sessionId);
-    expect(saved()).toContain("th-keep");
     await daemon.restart();
     await waitFor(() => (/agent messaging on .*agent\.sock/.test(daemon.log()) ? true : undefined), 10_000, "agent socket");
-    expect(daemon.log()).toMatch(/restored \d+ of \d+ saved session\(s\)/);
-    expect(await online("cli-test-node/badger")).toBe(true);
-    await cue(["send", "cli-test-node/badger", "after restart"]);
-    await queuedFor("th-keep", "after restart");
+    // Never restored: cued cannot tell an open thread from one whose Codex exited while it was down.
+    expect(daemon.log()).toContain("not restoring session th-keep: Codex sessions reconnect on their next prompt or cue command");
+    expect(await online("cli-test-node/badger")).toBe(false);
+    const sent = await cue(["send", "cli-test-node/badger", "while away"]);
+    expect(sent.stdout).toContain("offline");
 
-    // A restart that lost the list: the next prompt's ensure registers the thread again.
-    await daemon.restart(() => {
-      writeFileSync(join(daemon.dir, "data", "agent-sessions.json"), JSON.stringify({ version: 1, sessions: [] }));
-    });
+    const ensure = await hook("ensure", { session_id: "th-keep", transcript_path: codex.thread("th-keep"), cwd: "/work/badger", prompt: "go on" });
+    expect(ensure.stdout).toContain("reconnected this session as cli-test-node/badger; 1 waiting message(s) are being delivered");
+    await queuedFor("th-keep", "while away");
+
+    // A cue command from the thread reconnects it too.
+    await daemon.restart();
     await waitFor(() => (/agent messaging on .*agent\.sock/.test(daemon.log()) ? true : undefined), 10_000, "agent socket");
     expect(await online("cli-test-node/badger")).toBe(false);
-    const ensure = await hook("ensure", { session_id: "th-keep", transcript_path: codex.thread("th-keep"), cwd: "/work/badger", prompt: "go on" });
-    expect(ensure.stdout).toContain("reconnected this session as cli-test-node/badger");
+    await cue(["agents"], { CODEX_THREAD_ID: "th-keep", ...hookEnv });
     expect(await online("cli-test-node/badger")).toBe(true);
+  });
+
+  it("a cue command from a codex exec thread does not register it", async () => {
+    codex.thread("th-job", "exec");
+    const before = (await agents()).length;
+    const sent = await cue(["send", "cli-test-node/otter", "from a job"], { CODEX_THREAD_ID: "th-job", ...hookEnv });
+    expect(sent.code).toBe(0);
+    expect((await agents()).length).toBe(before);
+    expect(sent.stdout).not.toContain("reconnected");
+    const saved = SavedFile.parse(JSON.parse(readFileSync(join(daemon.dir, "data", "agent-sessions.json"), "utf8"))).sessions.map((s) => s.sessionId);
+    expect(saved).not.toContain("th-job");
   });
 });
