@@ -1,9 +1,10 @@
 import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { z } from "zod";
 
 /** Helpers for running the built `cued` and `cue` binaries against each other. */
 export const root = fileURLToPath(new URL("../../..", import.meta.url));
@@ -70,8 +71,8 @@ export async function startDaemon(prefix: string, extraYaml: (dir: string) => re
       "",
     ].join("\n"),
   );
-  // A Claude Code session running the tests exports its own CUE_SESSION_ID; keep it out.
-  const { CUE_SESSION_ID: _outer, ...inherited } = process.env;
+  // A Claude Code or Codex session running the tests exports its own session id; keep it out.
+  const { CUE_SESSION_ID: _outer, CODEX_THREAD_ID: _thread, CUE_CODEX_BIN: _bin, CODEX_HOME: _home, ...inherited } = process.env;
   const env: NodeJS.ProcessEnv = { ...inherited, CUE_COOKIE: COOKIE, CUE_SEEDS: `127.0.0.1:${port + 2}`, CUE_REQUESTER: "cli-tester", CUE_AGENT_SOCKET: join(dir, "agent.sock") };
   let log = "";
   let daemon: ChildProcess;
@@ -147,4 +148,56 @@ export function fakeClaude(dir: string, pid: number = process.pid): { socket: st
   });
   server.listen(socket);
   return { socket, transcript, received, server };
+}
+
+const Queued = z.object({ thread: z.string(), message: z.string() });
+
+/**
+ * A fake Codex for the codex sink: a `codex` script that records `codex queue`
+ * calls (and fails like Codex for an unknown thread), plus a Codex home whose
+ * threads are rollout files with a `session_meta` first line.
+ */
+export function fakeCodex(dir: string): { bin: string; home: string; queued: () => { thread: string; message: string }[]; thread(id: string, source?: "cli" | "exec"): string } {
+  const bin = join(dir, "codex");
+  const log = join(dir, "queued.jsonl");
+  const home = join(dir, "codex-home");
+  writeFileSync(
+    bin,
+    `#!${process.execPath}
+const fs = require("node:fs");
+const a = process.argv.slice(2);
+const at = (f) => a[a.indexOf(f) + 1];
+if (a[0] !== "queue") process.exit(2);
+const thread = at("--thread");
+const dir = require("node:path").join(process.env.CODEX_HOME, "sessions");
+const known = fs.readdirSync(dir, { recursive: true }).some((f) => String(f).endsWith("-" + thread + ".jsonl"));
+if (!known) { process.stderr.write("Error: failed to queue session message: thread/queue/add failed: failed to read thread: invalid thread-store request: no rollout found for thread id " + thread + "\\n"); process.exit(1); }
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ thread, message: at("--message") }) + "\\n");
+process.stdout.write("Queued message for thread " + thread + ".\\n");
+`,
+    { mode: 0o755 },
+  );
+  return {
+    bin,
+    home,
+    queued: () => {
+      let text = "";
+      try {
+        text = readFileSync(log, "utf8");
+      } catch {
+        return [];
+      }
+      return text
+        .split("\n")
+        .filter((l) => l !== "")
+        .map((l) => Queued.parse(JSON.parse(l)));
+    },
+    thread(id, source = "cli") {
+      const day = join(home, "sessions", "2026", "12", "22");
+      mkdirSync(day, { recursive: true });
+      const file = join(day, `rollout-2026-12-22T10-00-00-${id}.jsonl`);
+      writeFileSync(file, `${JSON.stringify({ type: "session_meta", payload: { id, source, originator: source === "exec" ? "codex_exec" : "codex-tui" } })}\n`);
+      return file;
+    },
+  };
 }

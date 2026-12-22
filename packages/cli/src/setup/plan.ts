@@ -24,6 +24,8 @@ export interface SetupContext {
   readonly force: boolean;
   /** How hooks invoke cue: `cue` when it is on PATH. */
   readonly cueCommand: string;
+  /** The user named this installer (`--harness`); otherwise one whose agent is missing skips itself. */
+  readonly explicit: boolean;
 }
 
 export interface SetupPlan {
@@ -31,6 +33,8 @@ export interface SetupPlan {
   readonly warnings: readonly string[];
   /** Lines for the user after applying: what to do next. */
   readonly notes: readonly string[];
+  /** Why the installer did nothing (its agent is not on this machine); printed instead of the changes. */
+  readonly skipped?: string;
 }
 
 /**

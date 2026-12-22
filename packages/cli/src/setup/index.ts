@@ -1,14 +1,16 @@
 import { homedir } from "node:os";
 import { relative } from "node:path";
 import { claudeInstaller } from "./claude.js";
+import { codexInstaller } from "./codex.js";
 import { applyChanges, findRoot, onPath, SCOPES, type HarnessInstaller, type Scope, type SetupContext } from "./plan.js";
 
 export { CUE_SKILLS, renderSkill, SKILL_MARKER, type Skill } from "./skills.js";
 export { claudeInstaller, CLAUDE_ALLOW_RULES, isCueHook, orderLike } from "./claude.js";
+export { codexInstaller, codexPresent, isCueCodexHook, renderCodexRules, CODEX_RULE_VERBS } from "./codex.js";
 export { applyChanges, findRoot, SCOPES, type FileChange, type HarnessInstaller, type Scope, type SetupContext, type SetupPlan } from "./plan.js";
 
-/** Every coding agent `cue setup` can configure. Codex, pi and opencode join here. */
-export const INSTALLERS: readonly HarnessInstaller[] = [claudeInstaller];
+/** Every coding agent `cue setup` can configure. pi and opencode join here. */
+export const INSTALLERS: readonly HarnessInstaller[] = [claudeInstaller, codexInstaller];
 
 export interface SetupCommand {
   readonly kind: "setup";
@@ -26,7 +28,8 @@ export interface SetupCommand {
 export const SETUP_USAGE = `setup (hooks and skills for coding agents):
   cue setup [--harness LIST] [--scope user|project|local] [--dir DIR] [--dry-run] [--remove] [--force] [--command CMD]
                                 install cue's hooks, permission rules and skills (harnesses: ${INSTALLERS.map((i) => i.id).join(", ")};
-                                default scope user: $CLAUDE_CONFIG_DIR or ~/.claude); run it again to update`;
+                                default scope user: $CLAUDE_CONFIG_DIR or ~/.claude, $CODEX_HOME or ~/.codex and ~/.agents/skills;
+                                without --harness, Codex only when it is on this machine); run it again to update`;
 
 export function isScope(value: string): value is Scope {
   return SCOPES.some((s) => s === value);
@@ -67,6 +70,7 @@ export function runSetup(command: SetupCommand, io: SetupIo): number {
     remove: command.remove,
     force: command.force,
     cueCommand,
+    explicit: command.harnesses.length > 0,
   };
   const show = (p: string) => (p.startsWith(ctx.root) && ctx.scope !== "user" ? relative(io.cwd, p) || p : p);
 
@@ -81,6 +85,10 @@ export function runSetup(command: SetupCommand, io: SetupIo): number {
       continue;
     }
     const verb = command.dryRun ? "would " : "";
+    if (plan.skipped !== undefined) {
+      io.out(`${installer.label}: skipped (${plan.skipped})\n`);
+      continue;
+    }
     io.out(`${installer.label} (${ctx.scope} scope${ctx.scope === "user" ? "" : `, ${ctx.root}`}):\n`);
     if (plan.changes.length === 0) io.out("  already up to date\n");
     for (const c of plan.changes) {

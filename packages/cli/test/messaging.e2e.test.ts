@@ -64,7 +64,7 @@ describe("cue agent messaging against a real cued", () => {
     const start = await cue(["claude-hook", "session-start"], hookEnv, hookInput());
     expect(start.code).toBe(0);
     expect(start.stdout).toContain("this session is the agent cli-test-node/planner.");
-    expect(readFileSync(envFile, "utf8")).toBe(`export CUE_SESSION_ID="sess-1"\nexport CUE_TRANSCRIPT_PATH=${JSON.stringify(claude.transcript)}\n`);
+    expect(readFileSync(envFile, "utf8")).toBe(`export CUE_SESSION_ID="sess-1"\nexport CUE_TRANSCRIPT_PATH=${JSON.stringify(claude.transcript)}\nunset CODEX_THREAD_ID CODEX_SESSION_ID\n`);
 
     const sent = await cue(["send", "cli-test-node/planner", "please review"]);
     const id = sent.stdout.split(" ")[0] ?? "";

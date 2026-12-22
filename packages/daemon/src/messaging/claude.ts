@@ -6,6 +6,7 @@ import type { MessageRecord } from "@cue/store";
 import type { SinkFactory } from "./socket.js";
 import type { SinkSpec } from "./sink-spec.js";
 import type { DeliveryOutcome, SessionSink } from "./sink.js";
+import { codexUnrestorableReason, createCodexSink } from "./codex.js";
 
 /**
  * Delivery into a live Claude Code session through its per-session inbox
@@ -190,7 +191,20 @@ export function createClaudeSink(spec: Extract<SinkSpec, { kind: "claude" }>, op
   };
 }
 
-/** The production sink factory: Claude Code sessions, with the configured ack timeout. */
-export function claudeSinkFactory(config: CueConfig): SinkFactory {
-  return (spec) => createClaudeSink(spec, { ackTimeoutMs: config.messaging.ackTimeoutSec * 1000 });
+/** The production sink factory: Claude Code and Codex sessions, with the configured ack timeout. */
+export function harnessSinkFactory(config: CueConfig): SinkFactory {
+  const timeoutMs = config.messaging.ackTimeoutSec * 1000;
+  const activeMs = config.messaging.codexActiveMinutes * 60_000;
+  return (spec) => (spec.kind === "claude" ? createClaudeSink(spec, { ackTimeoutMs: timeoutMs }) : createCodexSink(spec, { timeoutMs, activeMs }));
+}
+
+/** Why a saved session of either harness cannot be restored, or `null`. */
+export function sessionUnrestorableReason(spec: SinkSpec): string | null {
+  return spec.kind === "claude" ? unrestorableReason(spec) : codexUnrestorableReason(spec);
+}
+
+/** The user-given name of a restored session: Claude Code's registry; Codex has none cue reads. */
+export function restoredSessionName(spec: SinkSpec): string | null {
+  if (spec.kind !== "claude" || spec.registryPath === undefined) return null;
+  return userSessionName(readClaudeRegistry(spec.registryPath, { pid: spec.pid, sessionId: spec.sessionId }));
 }

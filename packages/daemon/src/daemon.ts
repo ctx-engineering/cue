@@ -14,7 +14,7 @@ import { GATEWAY_NAME, gatewayClient, type GatewayClient, type Signer } from "./
 import { createNotifier } from "./notify.js";
 import { MessagingService } from "./messaging/service.js";
 import { startAgentSocket, type AgentSocket, type SinkFactory, type SinkSpec } from "./messaging/socket.js";
-import { claudeSinkFactory } from "./messaging/claude.js";
+import { harnessSinkFactory } from "./messaging/claude.js";
 import { sessionsFile } from "./messaging/sessions-file.js";
 import { ensureDir, errorMessage, poolMap, type Runtime } from "./runtime.js";
 
@@ -276,7 +276,7 @@ export async function startCued(options: CuedOptions): Promise<Cued> {
           config,
           store,
           messaging,
-          sinks: options.agentSinks ?? claudeSinkFactory(config),
+          sinks: options.agentSinks ?? harnessSinkFactory(config),
           sessionsFile: savedSessions,
           ...(options.restorable === undefined ? {} : { restorable: options.restorable }),
         });

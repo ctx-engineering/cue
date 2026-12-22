@@ -17,6 +17,8 @@ export interface SessionSink {
   /** False once the session is known to be gone (process exited, connection closed). */
   alive(): boolean;
   close(): void;
+  /** The session's user was active (a prompt); sinks that expire with inactivity start over. */
+  touch?(): void;
   /** A name the user gave the session since it registered (Claude Code `/rename`); `null` when none. */
   userName?(): string | null;
 }

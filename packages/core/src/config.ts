@@ -112,6 +112,13 @@ const MessagingSchema = z
     maxDeliveries: z.number().int().positive().default(5),
     /** How long a session may take to queue a delivered message before the attempt counts as failed. */
     ackTimeoutSec: z.number().positive().default(10),
+    /**
+     * A Codex session counts as online for this long after its last user prompt. Codex keeps
+     * threads loaded in its shared daemon after the terminal closes, so cue cannot see a session
+     * end; past this window its messages wait in cue until the next prompt in that thread,
+     * instead of running as unattended background turns.
+     */
+    codexActiveMinutes: z.number().positive().default(30),
     /** A released alias stays reserved for its agent this long before another agent may take it. */
     aliasReserveDays: z.number().nonnegative().default(30),
   })

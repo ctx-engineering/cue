@@ -23,5 +23,16 @@ export const SinkSpecSchema = z.discriminatedUnion("kind", [
      */
     procStart: z.string().min(1).optional(),
   }),
+  z.object({
+    kind: z.literal("codex"),
+    /** The Codex thread (the hooks' `session_id`, `CODEX_THREAD_ID` in its shell commands). */
+    threadId: z.string().min(1),
+    /** The native Codex binary that runs `codex queue` (an absolute path, so cued's own PATH does not matter). */
+    bin: z.string().min(1),
+    /** The Codex home the session uses (`CODEX_HOME`, default `~/.codex`). */
+    codexHome: z.string().min(1),
+    /** The thread's rollout file; a restarted cued restores the session only while it exists. */
+    transcriptPath: z.string().min(1),
+  }),
 ]);
 export type SinkSpec = z.infer<typeof SinkSpecSchema>;

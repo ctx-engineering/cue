@@ -129,13 +129,13 @@ looks up `cue.gateway` and calls it. The cookie only gates cluster membership, s
 ### Agent messaging
 
 Long-lived agent sessions can message each other through cue: `cue send <alias> "<text>"`
-reaches another Claude Code session, waking it when idle. Each host with sessions runs `cued`,
-which serves a local agent socket. A Claude Code `SessionStart` hook (`cue claude-hook
-session-start`) registers the session under a stable agent with readable aliases (its folder, or
-the name the user gave the session), and messages are kept until the session has queued them.
-`cue setup` installs the hooks, permission rules and cue's skills (`cue-messaging`, `cue-jobs`,
-`cue-setup`) into Claude Code. Other coding agents will follow. See
-[docs/agent-messaging.md](docs/agent-messaging.md).
+reaches another Claude Code or Codex session, waking it when idle. Each host with sessions runs
+`cued`, which serves a local agent socket. A `SessionStart` hook (`cue claude-hook` or `cue
+codex-hook`) registers the session under a stable agent with readable aliases (its folder, or
+the name the user gave the session), and messages are kept until the session has queued them:
+through Claude Code's inbox socket, or `codex queue` for Codex. `cue setup` installs the hooks,
+permission rules and cue's skills (`cue-messaging`, `cue-jobs`, `cue-setup`) into Claude Code and
+Codex. See [docs/agent-messaging.md](docs/agent-messaging.md).
 
 ## Extension model: hooks and plugins
 
