@@ -9,7 +9,7 @@ import { GatewayError, type Caller } from "../auth.js";
 import { errorMessage } from "../runtime.js";
 import { AckInputSchema, InboxQuerySchema, RegisterInputSchema, SendInputSchema, type MessagingService, type Principal } from "./service.js";
 import type { DeliveryOutcome, SessionSink } from "./sink.js";
-import { readClaudeRegistry, unrestorableReason, userSessionName } from "./claude.js";
+import { restoredSessionName, sessionUnrestorableReason } from "./claude.js";
 import { SinkSpecSchema, type SinkSpec } from "./sink-spec.js";
 import type { SessionRecord, SessionsFile } from "./sessions-file.js";
 
@@ -33,9 +33,9 @@ export interface AgentSocketOptions {
   readonly sinks: SinkFactory;
   /** The saved sessions to restore before serving (the service saves them; see `persist`). */
   readonly sessionsFile?: SessionsFile;
-  /** Why a saved session cannot be restored, or `null`. Default: `unrestorableReason` for Claude sinks. */
+  /** Why a saved session cannot be restored, or `null`. Default: the harness's own check (`sessionUnrestorableReason`). */
   readonly restorable?: (spec: SinkSpec) => string | null;
-  /** The user-given name of a restored session, read fresh (default: from Claude Code's registry). */
+  /** The user-given name of a restored session, read fresh (default: from Claude Code's registry; none for Codex). */
   readonly sessionName?: (spec: SinkSpec) => string | null;
   /** Logs one line (default: stderr). */
   readonly log?: (line: string) => void;
@@ -172,7 +172,8 @@ export async function startAgentSocket(options: AgentSocketOptions): Promise<Age
   function register(input: z.infer<typeof RegisterInputSchema> & { sink: SinkSpec }) {
     const { sink, ...rest } = input;
     const record: SessionRecord = { sessionId: rest.sessionId, cwd: rest.cwd, spec: sink };
-    return messaging.register(principal(undefined), { ...rest, pid: rest.pid ?? sink.pid }, options.sinks(sink), record);
+    const pid = rest.pid ?? (sink.kind === "claude" ? sink.pid : undefined);
+    return messaging.register(principal(undefined), { ...rest, ...(pid === undefined ? {} : { pid }) }, options.sinks(sink), record);
   }
 
   /**
@@ -183,8 +184,8 @@ export async function startAgentSocket(options: AgentSocketOptions): Promise<Age
   function restore(file: SessionsFile): void {
     const { records, problems } = file.load();
     for (const p of problems) log(p);
-    const restorable = options.restorable ?? ((spec: SinkSpec) => unrestorableReason(spec));
-    const nameOf = options.sessionName ?? ((spec: SinkSpec) => (spec.registryPath === undefined ? null : userSessionName(readClaudeRegistry(spec.registryPath, { pid: spec.pid, sessionId: spec.sessionId }))));
+    const restorable = options.restorable ?? sessionUnrestorableReason;
+    const nameOf = options.sessionName ?? restoredSessionName;
     let restored = 0;
     for (const r of records) {
       const reason = restorable(r.spec);
@@ -194,7 +195,8 @@ export async function startAgentSocket(options: AgentSocketOptions): Promise<Age
       }
       try {
         const name = nameOf(r.spec);
-        messaging.register(principal(undefined), { sessionId: r.sessionId, cwd: r.cwd, pid: r.spec.pid, ...(name === null ? {} : { sessionName: name }) }, options.sinks(r.spec), r);
+        const pid = r.spec.kind === "claude" ? { pid: r.spec.pid } : {};
+        messaging.register(principal(undefined), { sessionId: r.sessionId, cwd: r.cwd, ...pid, ...(name === null ? {} : { sessionName: name }) }, options.sinks(r.spec), r);
         restored++;
       } catch (err) {
         log(`not restoring session ${r.sessionId}: ${errorMessage(err)}`);

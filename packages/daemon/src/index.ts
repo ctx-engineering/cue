@@ -17,4 +17,5 @@ export * from "./messaging/service.js";
 export * from "./messaging/socket.js";
 export * from "./messaging/sessions-file.js";
 export * from "./messaging/claude.js";
+export * from "./messaging/codex.js";
 export * from "./messaging/client.js";

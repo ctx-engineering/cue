@@ -112,6 +112,8 @@ export function parseCommand(argv: readonly string[]): Command {
     }
     case "claude-hook":
       return id === "session-start" || id === "session-end" || id === "ensure" ? { kind: "claude-hook", event: id } : { kind: "help" };
+    case "codex-hook":
+      return id === "session-start" || id === "session-end" || id === "ensure" ? { kind: "codex-hook", event: id } : { kind: "help" };
     default:
       return { kind: "help" };
   }

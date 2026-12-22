@@ -93,6 +93,8 @@ interface Session {
   /** The principal that registered the session, for renames it picks up later. */
   readonly principal: Principal;
   readonly pid: number | null;
+  /** The session's working directory (matches a cleared Codex thread to its session). */
+  readonly cwd: string;
   /** The last user-given name seen, so each rename adds one alias. */
   userName: string | null;
   /** A delivery is in flight. */
@@ -202,9 +204,11 @@ export class MessagingService {
     if (p.client === null) throw new GatewayError("registering a session needs a client to act as (messaging.client)");
     const client = p.client;
     let agent = this.store.agentBySession(input.sessionId);
-    if (agent === null && input.source === "clear" && input.pid !== undefined) {
-      // Same process, new session id: the conversation was cleared, the agent stays.
-      const live = [...this.sessions.values()].find((s) => s.pid === input.pid);
+    if (agent === null && input.source === "clear") {
+      // The conversation was cleared under a new session id; the agent stays. Claude Code: the
+      // same process. Codex runs every thread in one shared daemon, so there is no process to
+      // match: the only live Codex session of this client in the same folder, when there is one.
+      const live = input.pid !== undefined ? [...this.sessions.values()].find((s) => s.pid === input.pid) : sink.kind === "codex" ? this.onlyCodexSession(client, input.cwd) : undefined;
       if (live) {
         this.store.setAgentSession({ id: live.agentId, sessionId: input.sessionId });
         agent = this.store.getAgent(live.agentId);
@@ -229,7 +233,7 @@ export class MessagingService {
 
     const previous = this.sessions.get(agent.id);
     if (previous && previous.sink !== sink) previous.sink.close();
-    this.sessions.set(agent.id, { sessionId: input.sessionId, agentId: agent.id, sink, principal: p, pid: input.pid ?? null, userName: input.sessionName ?? null, busy: false, record });
+    this.sessions.set(agent.id, { sessionId: input.sessionId, agentId: agent.id, sink, principal: p, pid: input.pid ?? null, cwd: input.cwd, userName: input.sessionName ?? null, busy: false, record });
     this.saveSessions();
     const backlog = this.store.unacked(agent.id).length;
     // A new session gets every unacked message now, not after the retry delay.
@@ -270,6 +274,12 @@ export class MessagingService {
   }
 
   /** The session ended (hook, process exit, closed connection). Its messages wait in the store. */
+  /** The single live Codex session of `client` in `cwd`; `undefined` when there are none or several. */
+  private onlyCodexSession(client: string, cwd: string): Session | undefined {
+    const matches = [...this.sessions.values()].filter((s) => s.sink.kind === "codex" && s.cwd === cwd && s.principal.client === client);
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+
   unregister(sessionId: string): void {
     for (const [agentId, s] of this.sessions) {
       if (s.sessionId === sessionId) {
