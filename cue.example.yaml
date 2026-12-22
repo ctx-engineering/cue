@@ -110,4 +110,5 @@ messaging:
   redeliverAfterSec: 120
   maxDeliveries: 5
   ackTimeoutSec: 10
+  codexActiveMinutes: 30     # a Codex session is online this long after its last user prompt
   aliasReserveDays: 30       # a released alias stays reserved this long

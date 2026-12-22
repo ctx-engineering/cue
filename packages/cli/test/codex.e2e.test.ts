@@ -114,12 +114,12 @@ describe("Codex sessions against a real cued", () => {
     expect(inbox.stdout).toContain(id);
   });
 
-  it("after a cued restart, reconnects on the next prompt or cue command, not before", async () => {
+  it("after a cued restart, reconnects on the next user prompt, not before", async () => {
     await start("th-keep", "/work/badger");
     await daemon.restart();
     await waitFor(() => (/agent messaging on .*agent\.sock/.test(daemon.log()) ? true : undefined), 10_000, "agent socket");
     // Never restored: cued cannot tell an open thread from one whose Codex exited while it was down.
-    expect(daemon.log()).toContain("not restoring session th-keep: Codex sessions reconnect on their next prompt or cue command");
+    expect(daemon.log()).toContain("not restoring session th-keep: Codex sessions reconnect on their next user prompt");
     expect(await online("cli-test-node/badger")).toBe(false);
     const sent = await cue(["send", "cli-test-node/badger", "while away"]);
     expect(sent.stdout).toContain("offline");
@@ -128,12 +128,15 @@ describe("Codex sessions against a real cued", () => {
     expect(ensure.stdout).toContain("reconnected this session as cli-test-node/badger; 1 waiting message(s) are being delivered");
     await queuedFor("th-keep", "while away");
 
-    // A cue command from the thread reconnects it too.
+    // A cue command from the thread does not: it may come from a background turn in a closed session.
     await daemon.restart();
     await waitFor(() => (/agent messaging on .*agent\.sock/.test(daemon.log()) ? true : undefined), 10_000, "agent socket");
+    const own = await cue(["send", "cli-test-node/otter", "signed while offline"], { CODEX_THREAD_ID: "th-keep", ...hookEnv });
+    expect(own.code).toBe(0);
     expect(await online("cli-test-node/badger")).toBe(false);
-    await cue(["agents"], { CODEX_THREAD_ID: "th-keep", ...hookEnv });
-    expect(await online("cli-test-node/badger")).toBe(true);
+    // Otter is offline after the restarts too: the message waits, signed by the thread's agent.
+    const inbox = await cue(["inbox", "--agent", "cli-test-node/otter", "--json"]);
+    expect(inbox.stdout).toContain('"fromAlias": "cli-test-node/badger"');
   });
 
   it("a cue command from a codex exec thread does not register it", async () => {
@@ -146,4 +149,54 @@ describe("Codex sessions against a real cued", () => {
     const saved = SavedFile.parse(JSON.parse(readFileSync(join(daemon.dir, "data", "agent-sessions.json"), "utf8"))).sessions.map((s) => s.sessionId);
     expect(saved).not.toContain("th-job");
   });
+});
+
+/** The activity window (messaging.codexActiveMinutes), with a window of three seconds. */
+describe("Codex sessions go offline without user prompts", () => {
+  let daemon: Daemon;
+  let env: NodeJS.ProcessEnv;
+  let codex: ReturnType<typeof fakeCodex>;
+  let hookEnv: NodeJS.ProcessEnv;
+  const cue = (args: string[], extra: NodeJS.ProcessEnv = {}, input?: string): Promise<Run> => runCue(args, { ...env, ...extra }, input);
+  const online = async (alias: string) => Agents.parse(JSON.parse((await cue(["agents", "--json"])).stdout)).find((a) => a.primary === alias)?.online;
+  const hook = (event: string, input: Record<string, unknown>) => cue(["codex-hook", event], hookEnv, JSON.stringify(input));
+
+  beforeAll(async () => {
+    buildAll();
+    daemon = await startDaemon("cue-codex-idle-", (dir) => [`messaging: { socket: ${join(dir, "agent.sock")}, codexActiveMinutes: 0.05 }`]);
+    env = daemon.env;
+    codex = fakeCodex(daemon.dir);
+    hookEnv = { CUE_CODEX_BIN: codex.bin, CODEX_HOME: codex.home };
+    await waitFor(() => (/agent messaging on .*agent\.sock/.test(daemon.log()) ? true : undefined), 10_000, "agent socket");
+  }, 120_000);
+
+  afterAll(async () => {
+    await daemon?.stop();
+  });
+
+  it("keeps messages for a quiet session until its next user prompt; peer turns do not count", async () => {
+    const file = codex.thread("th-q");
+    await hook("session-start", { session_id: "th-q", transcript_path: file, cwd: "/work/quiet", source: "startup" });
+    expect(await online("cli-test-node/quiet")).toBe(true);
+    // A prompt inside the window keeps it online.
+    await new Promise((r) => setTimeout(r, 1500));
+    await hook("ensure", { session_id: "th-q", transcript_path: file, cwd: "/work/quiet", prompt: "keep going" });
+    await new Promise((r) => setTimeout(r, 1500));
+    expect(await online("cli-test-node/quiet")).toBe(true);
+
+    await waitFor(async () => ((await online("cli-test-node/quiet")) === false ? true : undefined), 10_000, "offline");
+    expect(daemon.log()).toContain("session th-q is offline (no prompt within messaging.codexActiveMinutes)");
+    const sent = await cue(["send", "cli-test-node/quiet", "while quiet"]);
+    expect(sent.stdout).toContain("offline");
+
+    // A peer turn (a background turn in a closed terminal, say) does not bring it back.
+    await hook("ensure", { session_id: "th-q", transcript_path: file, cwd: "/work/quiet", prompt: "[cue msg-20261222-0123456789 from n1/fox]\nping" });
+    expect(await online("cli-test-node/quiet")).toBe(false);
+    expect(codex.queued().some((q) => q.message.includes("while quiet"))).toBe(false);
+
+    // The user's next prompt does, and the waiting message goes in.
+    const back = await hook("ensure", { session_id: "th-q", transcript_path: file, cwd: "/work/quiet", prompt: "I'm back" });
+    expect(back.stdout).toContain("reconnected this session as cli-test-node/quiet; 1 waiting message(s) are being delivered");
+    await waitFor(() => codex.queued().find((q) => q.message.includes("while quiet")), 5000, "backlog");
+  }, 30_000);
 });

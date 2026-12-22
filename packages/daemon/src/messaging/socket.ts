@@ -116,7 +116,10 @@ export async function startAgentSocket(options: AgentSocketOptions): Promise<Age
         // live, a full register when cued lost it (a restart without a saved list, a session
         // that started while cued was down).
         const input = RegisterInputSchema.extend({ sink: SinkSpecSchema }).parse(p);
-        if (messaging.isLive(input.sessionId)) return { reconnected: false };
+        if (messaging.isLive(input.sessionId)) {
+          messaging.touch(input.sessionId);
+          return { reconnected: false };
+        }
         return { reconnected: true, ...register(input) };
       }
       case "attach": {

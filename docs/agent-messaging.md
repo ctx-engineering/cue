@@ -43,6 +43,12 @@ one right after its current turn. A zero exit is the ack.
   writes it to the session transcript as queued, or when `codex queue` succeeds. A session that doesn't take it (or a
   `crossSessionInbound: hold`/`refuse` setting) gets it again after `redeliverAfterSec` (120),
   up to `maxDeliveries` (5); then it is `undeliverable`, which the sender sees in `cue sent`.
+- **Codex sessions are online while their user is active.** Codex keeps a thread loaded in its
+  shared daemon after its terminal closes, fires no SessionEnd then, and would run a queued
+  message as a background turn nobody watches. So a Codex session counts as online for
+  `messaging.codexActiveMinutes` (30) after its last user prompt (or its start). After that its
+  messages wait in cue, and the next user prompt in that thread reconnects it and delivers them.
+  Peer-message turns and the session's own cue commands do not count as activity.
 - **Offline agents** keep their messages. They arrive when the session is back. `cue inbox`
   reads them without a live session; reading never acks, so run `cue ack <id>` for each one
   handled.
@@ -54,8 +60,8 @@ one right after its current turn. A zero exit is the ack.
   (`cue claude-hook ensure`) runs before each prompt, and any `cue` command run from the session
   reconnects it first. `cue attach` re-attaches with backoff. So upgrading or restarting cued
   needs no session restarts. Codex sessions are not restored: cue cannot tell an open Codex
-  thread from one whose Codex exited while cued was down. They reconnect on their next prompt
-  (`cue codex-hook ensure`) or cue command, and their messages wait in cue's mailbox until then.
+  thread from one whose Codex exited while cued was down. They reconnect on their next user prompt
+  (`cue codex-hook ensure`), and their messages wait in cue's mailbox until then.
 - **Security.** Messages are untrusted input to the receiving agent. Claude Code frames them as
   coming from another session (never as the user, and never as approval). Codex shows them as a
   user turn; cue's UserPromptSubmit hook adds a note to that turn saying it is a peer message

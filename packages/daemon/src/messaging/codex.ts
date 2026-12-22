@@ -12,9 +12,10 @@ import type { DeliveryOutcome, SessionSink } from "./sink.js";
  * model that signed `[cue …]` turns come from peer agents.
  *
  * Unlike Claude Code there is no per-session process to watch: by default
- * Codex runs threads, hooks and shell commands in one shared app-server daemon.
- * A session is live from its SessionStart hook until its SessionEnd hook, which
- * Codex fires on exit for every thread the process held.
+ * Codex runs threads, hooks and shell commands in one shared app-server daemon,
+ * which keeps a thread loaded after its terminal closes. A session is live from
+ * its SessionStart hook until its SessionEnd hook (fired when Codex itself ends
+ * the thread) or until `activeMs` passes without a user prompt.
  */
 
 type CodexSpec = Extract<SinkSpec, { kind: "codex" }>;
@@ -29,11 +30,11 @@ export const CODEX_INLINE_LIMIT = 96 * 1024;
  * Codex sessions are never restored after a cued restart. cue cannot tell whether a thread is
  * still open (no process to check), and a Codex that exited while cued was down could not
  * unregister: restoring it would ack every later message into a thread nobody reads. A live
- * session re-registers on its next prompt or cue command (`ensure`); until then its messages
+ * session re-registers on its next user prompt (`ensure`); until then its messages
  * wait in cue's mailbox.
  */
 export function codexUnrestorableReason(_spec: CodexSpec): string {
-  return "Codex sessions reconnect on their next prompt or cue command";
+  return "Codex sessions reconnect on their next user prompt";
 }
 
 function queue(spec: CodexSpec, text: string, timeoutMs: number): Promise<{ code: number | string | null; stderr: string }> {
@@ -60,8 +61,16 @@ export function codexText(message: MessageRecord, text: string): { text: string;
   };
 }
 
-export function createCodexSink(spec: CodexSpec, options: { timeoutMs: number }): SessionSink {
+/**
+ * `activeMs`: how long after its last user prompt the session counts as alive. Codex keeps a
+ * thread loaded in its shared daemon after the terminal closes and fires no SessionEnd then, so
+ * a message to a closed session would run as an unattended background turn. Past the window
+ * the service drops the session; its messages wait until the next prompt re-registers it.
+ */
+export function createCodexSink(spec: CodexSpec, options: { timeoutMs: number; activeMs: number; now?: () => number }): SessionSink {
+  const now = options.now ?? Date.now;
   let closed = false;
+  let lastActive = now();
   return {
     kind: "codex",
     async deliver(message: MessageRecord, text: string): Promise<DeliveryOutcome> {
@@ -74,7 +83,10 @@ export function createCodexSink(spec: CodexSpec, options: { timeoutMs: number })
       if (r.code === "ENOENT" || /no rollout found/i.test(r.stderr)) return "gone";
       return "failed";
     },
-    alive: () => !closed,
+    alive: () => !closed && now() - lastActive < options.activeMs,
+    touch: () => {
+      lastActive = now();
+    },
     close: () => {
       closed = true;
     },

@@ -167,18 +167,14 @@ async function openMailbox(io: MessagingIo): Promise<Mailbox> {
  * error, the command just runs. One extra request on the open socket.
  */
 async function ensureFromEnv(sock: AgentSocketClient, env: MessagingIo["env"]): Promise<void> {
-  let params: Record<string, unknown> | null;
+  // Codex: only a user prompt brings a session online (see messaging.codexActiveMinutes). A cue
+  // command may come from a background turn in a closed session, so it never registers one.
   const thread = env["CODEX_THREAD_ID"];
-  if (thread !== undefined && thread !== "") {
-    // codex exec threads never read queued messages, so a cue command from one must not register it.
-    const file = codexThreadFile(env, thread);
-    params = file === null || !codexMessagingThread(env, thread) ? null : codexRegistration(env, { session_id: thread, transcript_path: file, cwd: process.cwd() });
-  } else {
-    const session = env["CUE_SESSION_ID"];
-    const transcript = env["CUE_TRANSCRIPT_PATH"];
-    if (session === undefined || session === "" || transcript === undefined || transcript === "") return;
-    params = registration(env, { session_id: session, transcript_path: transcript, cwd: process.cwd() });
-  }
+  if (thread !== undefined && thread !== "") return;
+  const session = env["CUE_SESSION_ID"];
+  const transcript = env["CUE_TRANSCRIPT_PATH"];
+  if (session === undefined || session === "" || transcript === undefined || transcript === "") return;
+  const params = registration(env, { session_id: session, transcript_path: transcript, cwd: process.cwd() });
   if (params === null) return;
   try {
     await sock.request("ensure", params);
@@ -527,11 +523,14 @@ function codexRegistration(env: MessagingIo["env"], input: { session_id: string;
  * Codex hooks. SessionStart registers the thread with the local cued, which then
  * queues messages into it with `codex queue`, and prints the context the model
  * reads (Codex adds hook stdout as developer context). UserPromptSubmit
- * (`ensure`) reconnects a thread its cued lost and, when the turn is a queued
- * peer message, says so: Codex shows those as user turns. SessionEnd unregisters
- * the thread; Codex fires it on exit for every thread the process held, and not
- * on /clear. `codex exec` threads are skipped, because exec never reads queued
- * messages. A hook never fails the session: problems go in one line, exit 0.
+ * (`ensure`) marks user activity, which keeps the thread online for
+ * messaging.codexActiveMinutes, and reconnects a thread its cued dropped; when the
+ * turn is a queued peer message it only says so (Codex shows those as user turns).
+ * SessionEnd unregisters the thread. Codex fires it when it ends the thread: on exit
+ * of a TUI that runs threads in-process, not when the terminal of a thread hosted by
+ * the shared app-server daemon closes, and not on /clear. `codex exec` threads are
+ * skipped, because exec never reads queued messages. A hook never fails the
+ * session: problems go in one line, exit 0.
  */
 async function codexHook(event: HookEvent, io: MessagingIo): Promise<number> {
   let input: z.infer<typeof CodexHookInput>;
@@ -560,7 +559,12 @@ async function codexHook(event: HookEvent, io: MessagingIo): Promise<number> {
   const interactive = (job === undefined || job === "") && (transcript === null || codexInteractive(transcript));
   if (event === "ensure") {
     const note = input.prompt === undefined ? null : peerTurnNote(input.prompt);
-    if (note !== null) io.out(`${note}\n`);
+    // A peer turn is not the user's activity: it neither reconnects the session nor keeps it
+    // online, so a closed session cannot keep a conversation going in the background.
+    if (note !== null) {
+      io.out(`${note}\n`);
+      return 0;
+    }
     if (!interactive || transcript === null) return 0;
     return ensure(codexRegistration(env, { ...input, transcript_path: transcript }), io, "codex-hook");
   }

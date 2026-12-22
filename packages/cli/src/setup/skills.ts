@@ -53,6 +53,8 @@ Messages arrive on their own and start with a one-line cue signature. In Claude
 Code they come as a message from another session. In Codex they come as a new
 turn that looks like a user prompt; cue's hook adds a note that the turn is a
 peer message. An idle session gets it at once, a busy one after its current turn.
+A Codex session counts as online for 30 minutes after its user's last prompt;
+after that its messages wait until the next prompt.
 
 \`\`\`
 [cue <id> from <sender alias>]

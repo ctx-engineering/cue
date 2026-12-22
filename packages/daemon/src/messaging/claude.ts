@@ -194,7 +194,8 @@ export function createClaudeSink(spec: Extract<SinkSpec, { kind: "claude" }>, op
 /** The production sink factory: Claude Code and Codex sessions, with the configured ack timeout. */
 export function harnessSinkFactory(config: CueConfig): SinkFactory {
   const timeoutMs = config.messaging.ackTimeoutSec * 1000;
-  return (spec) => (spec.kind === "claude" ? createClaudeSink(spec, { ackTimeoutMs: timeoutMs }) : createCodexSink(spec, { timeoutMs }));
+  const activeMs = config.messaging.codexActiveMinutes * 60_000;
+  return (spec) => (spec.kind === "claude" ? createClaudeSink(spec, { ackTimeoutMs: timeoutMs }) : createCodexSink(spec, { timeoutMs, activeMs }));
 }
 
 /** Why a saved session of either harness cannot be restored, or `null`. */

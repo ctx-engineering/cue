@@ -162,6 +162,11 @@ export class MessagingService {
   }
 
   /** Whether a live session has this id (the `ensure` check). */
+  /** The session's user was active: sinks that expire with inactivity (Codex) start their window again. */
+  touch(sessionId: string): void {
+    for (const s of this.sessions.values()) if (s.sessionId === sessionId) s.sink.touch?.();
+  }
+
   isLive(sessionId: string): boolean {
     for (const s of this.sessions.values()) if (s.sessionId === sessionId && s.sink.alive()) return true;
     return false;
@@ -412,7 +417,7 @@ export class MessagingService {
     let dropped = false;
     for (const [agentId, s] of this.sessions) {
       if (!s.busy && !s.sink.alive()) {
-        this.log(`session ${s.sessionId} is gone`);
+        this.log(s.sink.kind === "codex" ? `session ${s.sessionId} is offline (no prompt within messaging.codexActiveMinutes)` : `session ${s.sessionId} is gone`);
         s.sink.close();
         this.sessions.delete(agentId);
         dropped = true;
